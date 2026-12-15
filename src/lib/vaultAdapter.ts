@@ -1,0 +1,233 @@
+import { ipc } from './ipc';
+import { computeBacklinks, type BacklinkWithContext } from '../features/links/wikiLinkParser';
+import type { NoteDocument, NoteMeta, SearchResult, VaultInfo } from '../types';
+
+const STORAGE_KEY = 'linknote_demo_vault_v1';
+
+function isTauriEnv(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function simpleHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function createSeedNotes(): NoteDocument[] {
+  const now = Date.now();
+  const docs: Array<{ id: string; filePath: string; title: string; content: string }> = [
+    {
+      id: 'note-1',
+      filePath: '회의록/선교회 주간 회의록.md',
+      title: '선교회 주간 회의록',
+      content: `# 선교회 주간 회의록
+
+- **일시**: 2026-12-15 10:00
+- **참석자**: 사역팀 전체
+
+## 이번 주 핵심 나눔
+이번 주 [[2026 기도제목]]을 중심으로 각 팀별 사역 일정을 조율했습니다.
+특히 [[전도팀 사역 계획]]에서 요청한 소책자 인쇄 건은 이번 주 금요일까지 확정하기로 했습니다.
+
+## 실행 항목
+- [x] 주간 기도제목 취합
+- [ ] 캠퍼스 전도 부스 일정 확정
+- [ ] [[로마서 12장 설교 노트]] 말씀 요약 공유`,
+    },
+    {
+      id: 'note-2',
+      filePath: '기도/2026 기도제목.md',
+      title: '2026 기도제목',
+      content: `# 2026 기도제목
+
+## 공동체 기도제목
+- [ ] 선교회 모든 지체가 말씀과 기도로 하나 되도록
+- [ ] [[전도팀 사역 계획]] 가운데 새 영혼들을 보내주시도록
+
+## 연결된 회의
+지난 [[선교회 주간 회의록]]에서 나눈 중보기도 요청을 매주 업데이트합니다.`,
+    },
+    {
+      id: 'note-3',
+      filePath: '사역/전도팀 사역 계획.md',
+      title: '전도팀 사역 계획',
+      content: `# 전도팀 사역 계획
+
+## 사역 목표
+- 캠퍼스 및 지역사회 섬김
+- 매주 목요일 오후 2시 정기 전도 모임
+
+## 준비 체크리스트
+- [ ] 전도지 500부 준비
+- [ ] 간식 및 따뜻한 차 준비
+- [ ] [[2026 기도제목]] 중보팀 연결`,
+    },
+    {
+      id: 'note-4',
+      filePath: '말씀/로마서 12장 설교 노트.md',
+      title: '로마서 12장 설교 노트',
+      content: `# 로마서 12장 설교 노트
+
+> 너희 몸을 하나님이 기뻐하시는 거룩한 산 제물로 드리라 (롬 12:1)
+
+## 핵심 요약
+예배는 주일 한 시간이 아니라 삶의 전 영역에서 드리는 순종입니다.
+
+## 사역 적용
+- [[선교회 주간 회의록]]에서 나눈 섬김의 태도를 기억하기`,
+    },
+  ];
+
+  return docs.map((d, idx) => ({
+    ...d,
+    contentHash: simpleHash(d.content),
+    updatedAt: now - idx * 60_000,
+  }));
+}
+
+function loadDemoNotes(): NoteDocument[] {
+  if (typeof localStorage === 'undefined') return createSeedNotes();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) {
+      const seed = createSeedNotes();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+      return seed;
+    }
+    return JSON.parse(raw) as NoteDocument[];
+  } catch {
+    return createSeedNotes();
+  }
+}
+
+function saveDemoNotes(notes: NoteDocument[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
+  } catch {
+    // Ignore storage quota errors in demo mode
+  }
+}
+
+export const vaultAdapter = {
+  isTauri: isTauriEnv,
+
+  async openVault(rootPath: string): Promise<{ info: VaultInfo; notes: NoteDocument[] }> {
+    if (isTauriEnv()) {
+      const info = await ipc.openVault(rootPath);
+      const metas = await ipc.listNotes();
+      const notes = await Promise.all(metas.map((m) => ipc.readNote(m.filePath)));
+      return { info, notes };
+    }
+
+    const notes = loadDemoNotes();
+    return {
+      info: { rootPath: rootPath || '~/Documents/LinkNote-Demo', noteCount: notes.length },
+      notes,
+    };
+  },
+
+  async saveNote(
+    filePath: string,
+    title: string,
+    content: string,
+    existingId?: string
+  ): Promise<NoteDocument> {
+    if (isTauriEnv()) {
+      const res = await ipc.saveNote({ filePath, content });
+      return { ...res.note, content };
+    }
+
+    const notes = loadDemoNotes();
+    const now = Date.now();
+    const contentHash = simpleHash(content);
+    const idx = notes.findIndex((n) => n.id === existingId || n.filePath === filePath);
+
+    const updated: NoteDocument = {
+      id: idx >= 0 ? notes[idx].id : existingId ?? `note-${crypto.randomUUID().slice(0, 8)}`,
+      filePath,
+      title,
+      content,
+      contentHash,
+      updatedAt: now,
+    };
+
+    if (idx >= 0) {
+      notes[idx] = updated;
+    } else {
+      notes.unshift(updated);
+    }
+
+    saveDemoNotes(notes);
+    return updated;
+  },
+
+  async searchNotes(query: string, notesSnapshot?: NoteDocument[]): Promise<SearchResult[]> {
+    const q = query.normalize('NFC').trim().toLowerCase();
+    if (!q) return [];
+
+    if (isTauriEnv()) {
+      return ipc.searchNotes(query);
+    }
+
+    const notes = notesSnapshot ?? loadDemoNotes();
+    const results: SearchResult[] = [];
+
+    for (const note of notes) {
+      const titleNorm = note.title.normalize('NFC').toLowerCase();
+      const bodyNorm = note.content.normalize('NFC').toLowerCase();
+      let rank = 0;
+
+      if (titleNorm === q) rank = 100;
+      else if (titleNorm.startsWith(q)) rank = 80;
+      else if (titleNorm.includes(q)) rank = 60;
+      else if (bodyNorm.includes(q)) rank = 30;
+
+      if (rank > 0) {
+        const idx = bodyNorm.indexOf(q);
+        const snippet =
+          idx >= 0
+            ? note.content.slice(Math.max(0, idx - 24), idx + 64).replace(/\s+/g, ' ').trim()
+            : note.content.slice(0, 80).replace(/\s+/g, ' ').trim();
+        results.push({
+          noteId: note.id,
+          title: note.title,
+          filePath: note.filePath,
+          snippet,
+          rank,
+        });
+      }
+    }
+
+    return results.sort((a, b) => b.rank - a.rank);
+  },
+
+  async getBacklinks(
+    targetNote: NoteDocument,
+    allNotes: NoteDocument[]
+  ): Promise<BacklinkWithContext[]> {
+    if (isTauriEnv()) {
+      const items = await ipc.getBacklinks(targetNote.id);
+      return items.map((item) => ({
+        ...item,
+        snippet: `[[${item.targetText}]]`,
+      }));
+    }
+
+    return computeBacklinks(targetNote, allNotes);
+  },
+
+  toMeta(doc: NoteDocument): NoteMeta {
+    return {
+      id: doc.id,
+      filePath: doc.filePath,
+      title: doc.title,
+      contentHash: doc.contentHash,
+      updatedAt: doc.updatedAt,
+    };
+  },
+};
