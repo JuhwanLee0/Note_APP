@@ -1,0 +1,52 @@
+export type FolderSyncMode = 'local_only' | 'cloud_private' | 'cloud_shared';
+
+export interface FolderSyncConfig {
+  folderPath: string;
+  syncMode: FolderSyncMode;
+  spaceId: string | null;
+  updatedAt: number;
+}
+
+export interface VaultInfo {
+  rootPath: string;
+  noteCount: number;
+}
+
+export interface NoteMeta {
+  id: string;
+  filePath: string;
+  title: string;
+  contentHash: string;
+  updatedAt: number;
+}
+
+export interface NoteDocument extends NoteMeta {
+  content: string;
+}
+
+export interface SearchResult {
+  noteId: string;
+  title: string;
+  filePath: string;
+  snippet: string;
+  rank: number;
+}
+
+export interface BacklinkItem {
+  sourceNoteId: string;
+  sourceTitle: string;
+  sourceFilePath: string;
+  targetText: string;
+  position: number;
+}
+
+export interface SaveNotePayload {
+  filePath: string;
+  content: string;
+  expectedHash?: string | null;
+}
+
+export interface SaveNoteResult {
+  note: NoteMeta;
+  conflict: boolean;
+}

@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Databases & local vault test data
+*.db
+*.db-wal
+*.db-shm
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
