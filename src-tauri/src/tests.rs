@@ -1,0 +1,426 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use uuid::Uuid;
+
+use crate::vault::{
+    sha256_hex, SaveNotePayload, VaultError, VaultState,
+};
+
+struct TempEnv {
+    base: PathBuf,
+    vault_dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl TempEnv {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!("linknote-test-{}", Uuid::new_v4()));
+        let vault_dir = base.join("vault");
+        let data_dir = base.join("index");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        Self {
+            base,
+            vault_dir,
+            data_dir,
+        }
+    }
+
+    fn open(&self) -> VaultState {
+        VaultState::open_with_data_dir(&self.vault_dir, &self.data_dir).unwrap()
+    }
+}
+
+impl Drop for TempEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn save(
+    vault: &mut VaultState,
+    file_path: &str,
+    content: &str,
+    expected_hash: Option<String>,
+) -> crate::vault::SaveNoteResult {
+    vault
+        .save_note(SaveNotePayload {
+            file_path: file_path.to_string(),
+            content: content.to_string(),
+            expected_hash,
+        })
+        .unwrap()
+}
+
+fn nfd_gido() -> String {
+    // 기 = U+1100 U+1175, 도 = U+1103 U+1169
+    "\u{1100}\u{1175}\u{1103}\u{1169}".to_string()
+}
+
+#[test]
+fn korean_fts_search_finds_prefix_substring_and_orders_titles() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    save(
+        &mut vault,
+        "기도제목.md",
+        "# 기도제목\n\n매일 기도하고 선교회를 위해 기도한다.",
+        None,
+    );
+    save(
+        &mut vault,
+        "오늘의 기도제목.md",
+        "# 오늘의 기도제목\n\n본문",
+        None,
+    );
+    save(&mut vault, "기도.md", "# 기도\n\n본문", None);
+    save(&mut vault, "선교회.md", "# 선교회\n\n함께 모인다.", None);
+    save(
+        &mut vault,
+        "nfd.md",
+        &format!("# {}\n\n정규화 시험", nfd_gido()),
+        None,
+    );
+    save(
+        &mut vault,
+        "body.md",
+        "# 회의록\n\n예배 후에 기도회를 진행한다.",
+        None,
+    );
+
+    let results = vault.search_notes("기도").unwrap();
+    assert!(!results.is_empty());
+    assert_eq!(results[0].title, "기도");
+    assert_eq!(results[0].rank, 0.0);
+
+    let prefix = results
+        .iter()
+        .find(|r| r.title == "기도제목")
+        .expect("prefix title match");
+    let contains = results
+        .iter()
+        .find(|r| r.title == "오늘의 기도제목")
+        .expect("contains title match");
+    assert!(prefix.rank < contains.rank);
+
+    let body_hit = results
+        .iter()
+        .find(|r| r.file_path == "body.md")
+        .expect("body word/prefix match via FTS5");
+    assert!(body_hit.snippet.contains("기도회"));
+
+    // NFD query and NFD-stored title normalize to NFC.
+    let nfd_results = vault.search_notes(&nfd_gido()).unwrap();
+    let nfd_titles: Vec<_> = nfd_results.iter().map(|r| r.title.as_str()).collect();
+    assert!(nfd_titles.contains(&"기도"));
+    assert!(nfd_titles.contains(&"기도제목"));
+    assert!(nfd_titles.contains(&"오늘의 기도제목"));
+
+    // Infix substring (선교회 contains 교회) is found even though it is not a
+    // token prefix.
+    let church_results = vault.search_notes("교회").unwrap();
+    assert!(church_results
+        .iter()
+        .any(|r| r.file_path == "선교회.md"));
+    assert!(church_results
+        .iter()
+        .any(|r| r.file_path == "기도제목.md"));
+    assert!(church_results
+        .iter()
+        .all(|r| r.snippet.contains("교회") || r.title.contains("교회")));
+
+    assert!(vault.search_notes("없는단어xyz").unwrap().is_empty());
+}
+
+#[test]
+fn save_writes_linknote_id_uuid_and_preserves_unknown_frontmatter() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let first = save(&mut vault, "note.md", "# Hello\n\nBody", None);
+    assert!(!first.conflict);
+    let parsed_id = Uuid::parse_str(&first.note.id).expect("app-created note has UUID id");
+
+    let on_disk = fs::read_to_string(env.vault_dir.join("note.md")).unwrap();
+    assert!(on_disk.starts_with("---\n"));
+    assert!(on_disk.contains(&format!("linknote_id: \"{parsed_id}\"")));
+    assert!(on_disk.ends_with("# Hello\n\nBody"));
+    assert_eq!(first.note.content_hash, sha256_hex(on_disk.as_bytes()));
+
+    let second = save(
+        &mut vault,
+        "note.md",
+        "# Hello again\n\nChanged",
+        Some(first.note.content_hash.clone()),
+    );
+    assert_eq!(second.note.id, first.note.id);
+    let on_disk_2 = fs::read_to_string(env.vault_dir.join("note.md")).unwrap();
+    assert!(on_disk_2.contains(&format!("linknote_id: \"{parsed_id}\"")));
+    assert_eq!(second.note.content_hash, sha256_hex(on_disk_2.as_bytes()));
+
+    // Reading an existing note without frontmatter does not modify the file.
+    let existing_raw = "# Existing note\n\nplain markdown\n";
+    let existing_path = env.vault_dir.join("existing.md");
+    fs::write(&existing_path, existing_raw).unwrap();
+    let read = vault.read_note("existing.md").unwrap();
+    assert!(read.meta.id.starts_with("path:"));
+    assert_eq!(read.content, "# Existing note\n\nplain markdown\n");
+    assert_eq!(fs::read_to_string(&existing_path).unwrap(), existing_raw);
+
+    // First save assigns a permanent UUID while preserving body content.
+    let saved_existing = save(
+        &mut vault,
+        "existing.md",
+        &read.content,
+        Some(read.meta.content_hash.clone()),
+    );
+    assert!(Uuid::parse_str(&saved_existing.note.id).is_ok());
+    assert_ne!(saved_existing.note.id, read.meta.id);
+    let existing_after = fs::read_to_string(&existing_path).unwrap();
+    assert!(existing_after.contains(&format!("linknote_id: \"{}\"", saved_existing.note.id)));
+    let reread = vault.read_note("existing.md").unwrap();
+    assert_eq!(reread.meta.id, saved_existing.note.id);
+
+    // Unknown frontmatter fields and existing UUID survive a save.
+    let custom_uuid = "11111111-1111-4111-8111-111111111111";
+    let custom_path = env.vault_dir.join("custom.md");
+    fs::write(
+        &custom_path,
+        format!("---\nlinknote_id: \"{custom_uuid}\"\ncustom_field: keep-me\ntitle: \"Custom Title\"\n---\nold body"),
+    )
+    .unwrap();
+    let custom_read = vault.read_note("custom.md").unwrap();
+    assert_eq!(custom_read.meta.id, custom_uuid);
+    assert_eq!(custom_read.meta.title, "Custom Title");
+    let custom_saved = save(
+        &mut vault,
+        "custom.md",
+        "new body",
+        Some(custom_read.meta.content_hash),
+    );
+    assert_eq!(custom_saved.note.id, custom_uuid);
+    assert_eq!(custom_saved.note.title, "Custom Title");
+    let custom_after = fs::read_to_string(&custom_path).unwrap();
+    assert!(custom_after.contains("custom_field: keep-me"));
+    assert!(custom_after.contains(&format!("linknote_id: \"{custom_uuid}\"")));
+    assert!(custom_after.ends_with("new body"));
+    assert!(!custom_after.contains("old body"));
+}
+
+#[test]
+fn atomic_save_detects_conflicts_and_leaves_no_temp_files() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let created = save(&mut vault, "conflict.md", "# Original", None);
+    let target = env.vault_dir.join("conflict.md");
+    let external_raw = "# External edit\n\nexternal";
+    fs::write(&target, external_raw).unwrap();
+
+    let conflict = vault
+        .save_note(SaveNotePayload {
+            file_path: "conflict.md".into(),
+            content: "# My draft".into(),
+            expected_hash: Some(created.note.content_hash.clone()),
+        })
+        .unwrap();
+    assert!(conflict.conflict);
+    assert_eq!(conflict.note.content_hash, sha256_hex(external_raw.as_bytes()));
+    assert_eq!(fs::read_to_string(&target).unwrap(), external_raw);
+
+    let reread = vault.read_note("conflict.md").unwrap();
+    assert_eq!(reread.content, external_raw);
+
+    let saved = save(
+        &mut vault,
+        "conflict.md",
+        "# Resolved",
+        Some(reread.meta.content_hash.clone()),
+    );
+    assert!(!saved.conflict);
+    let final_disk = fs::read_to_string(&target).unwrap();
+    assert!(final_disk.ends_with("# Resolved"));
+    assert_eq!(saved.note.content_hash, sha256_hex(final_disk.as_bytes()));
+
+    // Index database is stored outside the vault root.
+    assert!(!vault.db_path().starts_with(&env.vault_dir));
+    assert!(vault.db_path().starts_with(&env.data_dir));
+
+    let leftovers: Vec<String> = fs::read_dir(&env.vault_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".tmp") || name.ends_with(".db"))
+        .collect();
+    assert!(leftovers.is_empty(), "unexpected temp/index files: {leftovers:?}");
+}
+
+#[test]
+fn backlinks_preserve_duplicate_links_and_refresh_after_edit() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let target = save(&mut vault, "회의록.md", "# 회의록\n\n결정 사항", None);
+    let source = save(
+        &mut vault,
+        "source.md",
+        "# Source\n\n[[회의록]] first [[회의록|alias]] second [[회의록]]",
+        None,
+    );
+
+    let backlinks = vault.get_backlinks(&target.note.id).unwrap();
+    assert_eq!(backlinks.len(), 3);
+    assert_eq!(
+        backlinks.iter().map(|b| b.position).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(backlinks.iter().all(|b| b.target_text == "회의록"));
+    assert!(backlinks
+        .iter()
+        .all(|b| b.source_note_id == source.note.id && b.source_file_path == "source.md"));
+    assert!(backlinks.iter().all(|b| b.source_title == "Source"));
+
+    let edited = save(
+        &mut vault,
+        "source.md",
+        "# Source\n\none link left [[회의록|alias]]",
+        Some(source.note.content_hash.clone()),
+    );
+    let backlinks_after = vault.get_backlinks(&target.note.id).unwrap();
+    assert_eq!(backlinks_after.len(), 1);
+    assert_eq!(backlinks_after[0].position, 0);
+    assert_eq!(backlinks_after[0].target_text, "회의록");
+    assert_eq!(edited.note.id, source.note.id);
+
+    // Duplicate titles are ambiguous and only resolve with a relative path.
+    let a = save(&mut vault, "a/같은제목.md", "# 같은제목", None);
+    let b = save(&mut vault, "b/같은제목.md", "# 같은제목", None);
+    save(&mut vault, "ambiguous.md", "[[같은제목]]", None);
+    assert!(vault.get_backlinks(&a.note.id).unwrap().is_empty());
+    assert!(vault.get_backlinks(&b.note.id).unwrap().is_empty());
+
+    save(&mut vault, "pathlink.md", "[[b/같은제목]]", None);
+    let b_links = vault.get_backlinks(&b.note.id).unwrap();
+    assert_eq!(b_links.len(), 1);
+    assert_eq!(b_links[0].source_file_path, "pathlink.md");
+    assert!(vault.get_backlinks(&a.note.id).unwrap().is_empty());
+}
+
+#[test]
+fn blocks_path_traversal_and_symlink_escape() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let outside_dir = env.base.join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("outside.md");
+    fs::write(&outside_file, "secret outside").unwrap();
+
+    let absolute = outside_file.to_string_lossy().to_string();
+    assert!(vault.read_note("../outside/outside.md").is_err());
+    assert!(vault.read_note(&absolute).is_err());
+    assert!(vault
+        .save_note(SaveNotePayload {
+            file_path: "../evil.md".into(),
+            content: "evil".into(),
+            expected_hash: None,
+        })
+        .is_err());
+    assert!(vault
+        .save_note(SaveNotePayload {
+            file_path: "sub/../../evil.md".into(),
+            content: "evil".into(),
+            expected_hash: None,
+        })
+        .is_err());
+    assert!(vault
+        .save_note(SaveNotePayload {
+            file_path: absolute.clone(),
+            content: "evil".into(),
+            expected_hash: None,
+        })
+        .is_err());
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "secret outside");
+    assert!(!env.base.join("evil.md").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        symlink(&outside_file, env.vault_dir.join("link.md")).unwrap();
+        assert!(vault.read_note("link.md").is_err());
+        assert!(vault
+            .save_note(SaveNotePayload {
+                file_path: "link.md".into(),
+                content: "pwn".into(),
+                expected_hash: None,
+            })
+            .is_err());
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "secret outside");
+
+        symlink(&outside_dir, env.vault_dir.join("linkdir")).unwrap();
+        assert!(vault.read_note("linkdir/outside.md").is_err());
+        assert!(vault
+            .save_note(SaveNotePayload {
+                file_path: "linkdir/new.md".into(),
+                content: "pwn".into(),
+                expected_hash: None,
+            })
+            .is_err());
+        assert!(!outside_dir.join("new.md").exists());
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "secret outside");
+    }
+
+    // A regular note inside the vault still works.
+    let ok = save(&mut vault, "nested/ok.md", "# OK", None);
+    let read = vault.read_note("nested/ok.md").unwrap();
+    assert_eq!(read.meta.id, ok.note.id);
+    assert_eq!(read.content, "# OK");
+}
+
+#[test]
+fn incremental_reindex_rebuilds_after_external_changes_deletes_and_db_loss() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    save(&mut vault, "keep.md", "# Keep\n\n기도 내용", None);
+    save(&mut vault, "remove.md", "# Remove\n\n사라질 노트", None);
+    assert_eq!(vault.list_notes().unwrap().len(), 2);
+
+    // External edit is picked up incrementally.
+    fs::write(env.vault_dir.join("keep.md"), "# Keep\n\n새로운 말씀").unwrap();
+    assert!(vault.search_notes("새로운").unwrap().iter().any(|r| r.file_path == "keep.md"));
+
+    // External deletion removes the note and its index rows.
+    fs::remove_file(env.vault_dir.join("remove.md")).unwrap();
+    assert_eq!(vault.search_notes("사라질").unwrap().len(), 0);
+    assert_eq!(vault.list_notes().unwrap().len(), 1);
+
+    // Drop the vault and delete the derived index database; reopening rebuilds
+    // identical search and backlink data from Markdown files alone.
+    save(&mut vault, "linker.md", "# Linker\n\n[[keep]]", None);
+    let db_path = vault.db_path().to_path_buf();
+    drop(vault);
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(db_path.with_extension("db-wal"));
+    let _ = fs::remove_file(db_path.with_extension("db-shm"));
+
+    let mut reopened = env.open();
+    assert_eq!(reopened.note_count().unwrap(), 2);
+    let results = reopened.search_notes("말씀").unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].file_path, "keep.md");
+    let notes = reopened.list_notes().unwrap();
+    let keep = notes.iter().find(|n| n.file_path == "keep.md").unwrap();
+    let backlinks = reopened.get_backlinks(&keep.id).unwrap();
+    assert_eq!(backlinks.len(), 1);
+    assert_eq!(backlinks[0].source_file_path, "linker.md");
+
+    // Invalid vault root is rejected.
+    let missing = env.base.join("missing");
+    assert!(matches!(
+        VaultState::open_with_data_dir(Path::new(&missing), &env.data_dir),
+        Err(VaultError::InvalidPath(_))
+    ));
+}
