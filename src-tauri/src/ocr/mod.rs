@@ -2,7 +2,9 @@ pub mod macos_vision;
 pub mod worker;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -12,11 +14,26 @@ pub enum OcrError {
     Io(#[from] std::io::Error),
     #[error("OCR provider failed: {0}")]
     Failed(String),
+    #[error("OCR cancelled")]
+    Cancelled,
+    #[error("OCR timed out after {0:?}")]
+    TimedOut(Duration),
 }
 
 pub trait OcrProvider: Send + Sync {
     fn provider_name(&self) -> &'static str;
     fn extract_text(&self, file_path: &Path) -> Result<String, OcrError>;
+
+    fn extract_text_with_cancel(
+        &self,
+        file_path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<String, OcrError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(OcrError::Cancelled);
+        }
+        self.extract_text(file_path)
+    }
 }
 
 pub struct NoopOcrProvider;

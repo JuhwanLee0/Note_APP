@@ -1006,3 +1006,251 @@ fn high_14_sqlite_upsert_preserves_attachment_fk_and_relinks_orphaned_attachment
     assert_eq!(after_relink[0].note_id.as_deref(), Some(note_id.as_str()));
     assert_eq!(vault.search_notes("보존 테스트").unwrap().len(), 1);
 }
+
+struct SlowCancellableOcrProvider {
+    started_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl OcrProvider for SlowCancellableOcrProvider {
+    fn provider_name(&self) -> &'static str {
+        "slow-cancellable"
+    }
+
+    fn extract_text(&self, _file_path: &Path) -> Result<String, OcrError> {
+        thread::sleep(Duration::from_secs(5));
+        Ok("never".into())
+    }
+
+    fn extract_text_with_cancel(
+        &self,
+        _file_path: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, OcrError> {
+        if let Ok(mut guard) = self.started_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(OcrError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok("completed".into())
+    }
+}
+
+#[test]
+fn medium_18_ocr_bounded_queue_rejects_overflow_without_blocking_and_cancels_fast() {
+    let env = TempEnv::new();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let provider = Arc::new(SlowCancellableOcrProvider {
+        started_tx: std::sync::Mutex::new(Some(started_tx)),
+    });
+
+    // Queue capacity = 1 (1 active in worker + 1 buffered in sync_channel; 3rd must reject immediately)
+    let mut vault =
+        VaultState::open_with_ocr_capacity(&env.vault_dir, &env.data_dir, provider, 1).unwrap();
+    save(&mut vault, "선교회/대용량.md", "# 대용량\n\nPDF 테스트", None);
+
+    let first = vault
+        .save_attachment(SaveAttachmentPayload {
+            vault_id: None,
+            note_file_path: "선교회/대용량.md".into(),
+            file_name: "scan1.png".into(),
+            bytes: b"img-1".to_vec(),
+        })
+        .unwrap();
+    assert_eq!(first.ocr_status, "pending");
+
+    // Wait until worker pulls `first` out of the 1-slot channel and enters extract_text_with_cancel
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // `second` fills the 1-slot bounded sync_channel
+    let second = vault
+        .save_attachment(SaveAttachmentPayload {
+            vault_id: None,
+            note_file_path: "선교회/대용량.md".into(),
+            file_name: "scan2.png".into(),
+            bytes: b"img-2".to_vec(),
+        })
+        .unwrap();
+    assert_eq!(second.ocr_status, "pending");
+
+    // `third` overflows the bounded queue -> returns immediately without blocking, status = "failed"
+    let enqueue_start = std::time::Instant::now();
+    let third = vault
+        .save_attachment(SaveAttachmentPayload {
+            vault_id: None,
+            note_file_path: "선교회/대용량.md".into(),
+            file_name: "scan3.png".into(),
+            bytes: b"img-3".to_vec(),
+        })
+        .unwrap();
+    assert!(enqueue_start.elapsed() < Duration::from_millis(500));
+    assert_eq!(third.ocr_status, "failed");
+
+    // Shutting down workers cancels the 5s in-flight job immediately (< 600ms)
+    let shutdown_start = std::time::Instant::now();
+    vault.shutdown_workers();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_millis(600),
+        "shutdown_workers blocked too long: {:?}",
+        shutdown_start.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn medium_18_ocr_subprocess_timeout_and_cancel_kill_child_process() {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Subprocess exceeding timeout is killed and returns OcrError::TimedOut
+    let cancel = AtomicBool::new(false);
+    let mut timeout_cmd = Command::new("/bin/sleep");
+    timeout_cmd.arg("5");
+    let started = std::time::Instant::now();
+    let res = crate::ocr::macos_vision::run_command_with_timeout_and_cancel(
+        &mut timeout_cmd,
+        Duration::from_millis(120),
+        &cancel,
+    );
+    assert!(matches!(res, Err(OcrError::TimedOut(_))));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // 2. Subprocess cancelled mid-run is killed immediately and returns OcrError::Cancelled
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let mut cancel_cmd = Command::new("/bin/sleep");
+    cancel_cmd.arg("5");
+    let started_cancel = std::time::Instant::now();
+    let cancel_res = crate::ocr::macos_vision::run_command_with_timeout_and_cancel(
+        &mut cancel_cmd,
+        Duration::from_secs(5),
+        &cancel_flag,
+    );
+    assert!(matches!(cancel_res, Err(OcrError::Cancelled)));
+    assert!(started_cancel.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn medium_20_rename_rolls_back_all_files_and_index_on_mid_flight_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let target = save(&mut vault, "사역/원본계획.md", "# 원본계획\n\n핵심 사역 내용", None);
+    save(
+        &mut vault,
+        "a_회의/메모1.md",
+        "# 메모1\n\n첫 번째 링크 [[원본계획]]",
+        None,
+    );
+    save(
+        &mut vault,
+        "z_잠금/메모2.md",
+        "# 메모2\n\n두 번째 링크 [[원본계획|별칭]]",
+        None,
+    );
+
+    let orig_target_disk = fs::read_to_string(env.vault_dir.join("사역/원본계획.md")).unwrap();
+    let orig_memo1_disk = fs::read_to_string(env.vault_dir.join("a_회의/메모1.md")).unwrap();
+    let orig_memo2_disk = fs::read_to_string(env.vault_dir.join("z_잠금/메모2.md")).unwrap();
+
+    // Make `z_잠금` directory read-only (0o555): pre-flight read succeeds, `사역/새계획.md` and
+    // `a_회의/메모1.md` writes succeed, then `z_잠금/메모2.md` atomic_write temp file creation fails!
+    let locked_dir = env.vault_dir.join("z_잠금");
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let rename_res = vault.rename_note("사역/원본계획.md", "새계획");
+
+    // Restore permissions immediately so TempEnv cleanup always succeeds
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(rename_res.is_err(), "rename should fail when backlink #2 dir is read-only");
+
+    // Verify ALL mutations were rolled back cleanly (zero partial backlinks, zero duplicate UUID files)
+    assert!(!env.vault_dir.join("사역/새계획.md").exists());
+    assert!(env.vault_dir.join("사역/원본계획.md").exists());
+    assert_eq!(
+        fs::read_to_string(env.vault_dir.join("사역/원본계획.md")).unwrap(),
+        orig_target_disk
+    );
+    assert_eq!(
+        fs::read_to_string(env.vault_dir.join("a_회의/메모1.md")).unwrap(),
+        orig_memo1_disk
+    );
+    assert_eq!(
+        fs::read_to_string(env.vault_dir.join("z_잠금/메모2.md")).unwrap(),
+        orig_memo2_disk
+    );
+
+    // Journal file was cleaned up after successful rollback
+    let journal_path = crate::vault::rename_journal_path_for(&env.data_dir, vault.vault_id());
+    assert!(!journal_path.exists());
+
+    // SQLite index & backlinks remain intact for the original note
+    assert_eq!(vault.note_count().unwrap(), 3);
+    let backlinks = vault.get_backlinks(&target.note.id).unwrap();
+    assert_eq!(backlinks.len(), 2);
+}
+
+#[test]
+fn medium_20_reopen_recovers_interrupted_rename_from_rollback_journal() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let target = save(&mut vault, "사역/구제목.md", "# 구제목\n\n원본 본문", None);
+    save(&mut vault, "회의록.md", "# 회의록\n\n참조 [[구제목]]", None);
+
+    let vault_id = vault.vault_id().to_string();
+    let orig_target_raw = fs::read_to_string(env.vault_dir.join("사역/구제목.md")).unwrap();
+    let orig_ref_raw = fs::read_to_string(env.vault_dir.join("회의록.md")).unwrap();
+    let orig_target_hash = sha256_hex(orig_target_raw.as_bytes());
+    let orig_ref_hash = sha256_hex(orig_ref_raw.as_bytes());
+    drop(vault);
+
+    // Simulate a crash mid-rename: journal exists, new file created, backlink partially rewritten, old file gone
+    let journal_path = crate::vault::rename_journal_path_for(&env.data_dir, &vault_id);
+    let journal_json = serde_json::json!({
+        "vault_id": vault_id,
+        "old_rel": "사역/구제목.md",
+        "new_rel": "사역/신제목.md",
+        "old_original_content": orig_target_raw,
+        "old_original_hash": orig_target_hash,
+        "backlinks": [
+            {
+                "rel_path": "회의록.md",
+                "original_content": orig_ref_raw,
+                "original_hash": orig_ref_hash,
+            }
+        ]
+    });
+    fs::write(&journal_path, serde_json::to_string(&journal_json).unwrap()).unwrap();
+    fs::write(env.vault_dir.join("사역/신제목.md"), "# 신제목\n\n중간 파일").unwrap();
+    fs::write(env.vault_dir.join("회의록.md"), "# 회의록\n\n참조 [[신제목]]").unwrap();
+    fs::remove_file(env.vault_dir.join("사역/구제목.md")).unwrap();
+
+    // Reopening the vault MUST replay the rollback journal before indexing
+    let reopened = env.open();
+    assert!(!journal_path.exists());
+    assert!(!env.vault_dir.join("사역/신제목.md").exists());
+    assert!(env.vault_dir.join("사역/구제목.md").exists());
+    assert_eq!(
+        fs::read_to_string(env.vault_dir.join("회의록.md")).unwrap(),
+        orig_ref_raw
+    );
+    assert_eq!(reopened.note_count().unwrap(), 2);
+    let backlinks = reopened.get_backlinks(&target.note.id).unwrap();
+    assert_eq!(backlinks.len(), 1);
+    assert_eq!(backlinks[0].source_file_path, "회의록.md");
+}

@@ -260,6 +260,20 @@ impl VaultState {
         data_dir: &Path,
         ocr_provider: Arc<dyn OcrProvider>,
     ) -> Result<Self, VaultError> {
+        Self::open_with_ocr_capacity(
+            root,
+            data_dir,
+            ocr_provider,
+            crate::ocr::worker::DEFAULT_OCR_QUEUE_CAPACITY,
+        )
+    }
+
+    pub fn open_with_ocr_capacity(
+        root: &Path,
+        data_dir: &Path,
+        ocr_provider: Arc<dyn OcrProvider>,
+        ocr_queue_capacity: usize,
+    ) -> Result<Self, VaultError> {
         if !root.exists() {
             return Err(VaultError::InvalidPath(format!(
                 "Vault root does not exist: {}",
@@ -279,6 +293,12 @@ impl VaultState {
         let vault_id = key[..24].to_string();
         let db_path = data_dir.join(format!("{vault_id}.db"));
         let sync_db_path = data_dir.join(format!("{vault_id}.sync.db"));
+        let journal_path = rename_journal_path_for(data_dir, &vault_id);
+
+        // Issue 20 Fix: Recover any interrupted rename operation from its rollback journal
+        // before opening/synchronizing the derived SQLite index.
+        recover_rename_journal_if_present(&canonical_root, &journal_path)?;
+
         let conn = db::init_index_db(
             db_path
                 .to_str()
@@ -297,10 +317,16 @@ impl VaultState {
             conn,
             sync_conn,
             ocr_provider,
-            ocr_worker: OcrWorker::start(),
+            ocr_worker: OcrWorker::start_with_capacity(ocr_queue_capacity),
         };
         state.sync_index()?;
         Ok(state)
+    }
+
+    /// Issue 18 Fix: Signals cancellation to active/queued OCR jobs and joins the
+    /// worker thread. Called outside `AppState` Mutex locks during Vault switches.
+    pub fn shutdown_workers(&mut self) {
+        self.ocr_worker.shutdown();
     }
 
     pub fn vault_id(&self) -> &str {
@@ -835,16 +861,19 @@ impl VaultState {
         payload: SaveAttachmentPayload,
     ) -> Result<AttachmentRecord, VaultError> {
         self.check_vault_id(payload.vault_id.as_deref())?;
-        let (record, abs_target, supports_ocr) =
+        let (mut record, abs_target, supports_ocr) =
             attachments::save_attachment_to_folder(&self.root, &mut self.conn, payload)?;
         if supports_ocr {
-            self.ocr_worker.enqueue(OcrJob {
+            let accepted = self.ocr_worker.enqueue(OcrJob {
                 attachment_id: record.id.clone(),
                 note_id: record.note_id.clone(),
                 abs_path: abs_target,
                 db_path: self.db_path.clone(),
                 provider: Arc::clone(&self.ocr_provider),
             });
+            if !accepted {
+                record.ocr_status = "failed".to_string();
+            }
         }
         Ok(record)
     }
@@ -864,6 +893,13 @@ impl VaultState {
         self.rename_note_for_vault(None, old_file_path, new_title)
     }
 
+    /// Issue 20 Fix: Atomic, journaled note rename + backlink refactoring.
+    /// 1. Pre-collects all affected files, original contents, and SHA-256 hashes.
+    /// 2. Persists a write-ahead rollback journal in the index directory.
+    /// 3. Applies target creation, backlink updates, old-file deletion (strictly
+    ///    checked), and single-batch SQLite update.
+    /// 4. On ANY failure, immediately rolls back all created/modified files to
+    ///    their exact original contents and restores SQLite consistency.
     pub fn rename_note_for_vault(
         &mut self,
         vault_id: Option<&str>,
@@ -876,6 +912,7 @@ impl VaultState {
             return Err(VaultError::InvalidPath("new title cannot be empty".into()));
         }
 
+        // --- Phase 1: Pre-flight collection & verification (zero mutations) ---
         let old_abs = resolve_safe_path(&self.root, old_file_path)?;
         let old_rel = frontmatter::relative_path(&self.root, &old_abs);
         let folder_path = db::derive_folder_path(&old_rel);
@@ -892,20 +929,6 @@ impl VaultState {
             format!("{folder_path}/{safe_stem}.md")
         };
 
-        let old_bytes = fs::read(&old_abs).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                VaultError::NotFound(old_file_path.to_string())
-            } else {
-                VaultError::Io(err)
-            }
-        })?;
-        let old_content = String::from_utf8(old_bytes)
-            .map_err(|_| VaultError::InvalidUtf8(old_file_path.to_string()))?;
-        let old_split = Frontmatter::split(&old_content);
-        let old_title = derive_title(&old_split.frontmatter, &old_rel, old_split.body);
-        let old_no_ext = old_rel.strip_suffix(".md").unwrap_or(&old_rel).to_string();
-        let new_no_ext = new_rel.strip_suffix(".md").unwrap_or(&new_rel).to_string();
-
         let new_abs = resolve_safe_path(&self.root, &new_rel)?;
         if new_abs != old_abs && new_abs.exists() {
             return Err(VaultError::Conflict(format!(
@@ -913,6 +936,22 @@ impl VaultState {
             )));
         }
 
+        let old_bytes = fs::read(&old_abs).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VaultError::NotFound(old_file_path.to_string())
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
+        let old_hash = sha256_hex(&old_bytes);
+        let old_content = String::from_utf8(old_bytes)
+            .map_err(|_| VaultError::InvalidUtf8(old_file_path.to_string()))?;
+        let old_split = Frontmatter::split(&old_content);
+        let old_title = derive_title(&old_split.frontmatter, &old_rel, old_split.body);
+        let old_no_ext = old_rel.strip_suffix(".md").unwrap_or(&old_rel).to_string();
+        let new_no_ext = new_rel.strip_suffix(".md").unwrap_or(&new_rel).to_string();
+
+        let had_existing_uuid = old_split.frontmatter.linknote_id().is_some();
         let mut fm = old_split.frontmatter.clone();
         let id = fm
             .linknote_id()
@@ -920,14 +959,9 @@ impl VaultState {
         fm.set_linknote_id(&id);
         fm.set("title", &format!("\"{}\"", clean_title.replace('"', "\\\"")));
         let rendered_target = fm.render(old_split.body);
-
-        atomic_write(&new_abs, &rendered_target)?;
-        if new_abs != old_abs {
-            let _ = fs::remove_file(&old_abs);
-        }
-
         let new_hash = sha256_hex(rendered_target.as_bytes());
         let updated_at = now_millis();
+
         let note_meta = NoteMeta {
             id,
             file_path: new_rel.clone(),
@@ -935,17 +969,32 @@ impl VaultState {
             content_hash: new_hash,
             updated_at,
         };
-        // UPSERT updates file_path in-place for the same note ID, preserving attachment FKs!
-        db::upsert_note_with_frontmatter(&mut self.conn, &note_meta, old_split.body, &fm)?;
 
-        // Scan all other markdown files and rewrite backlinks preserving aliases
+        struct BacklinkRewritePlan {
+            abs_path: PathBuf,
+            rel_path: String,
+            original_content: String,
+            original_hash: String,
+            rewritten_content: String,
+            new_meta: NoteMeta,
+            new_body: String,
+            new_fm: Frontmatter,
+        }
+
         let mut updated_backlink_count = 0usize;
+        let mut backlink_plans: Vec<BacklinkRewritePlan> = Vec::new();
         let all_files = frontmatter::collect_markdown_files(&self.root)?;
+
         for path in all_files {
-            if path == new_abs {
+            if path == old_abs || path == new_abs {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(VaultError::Io(err)),
+            };
+            let Ok(raw) = String::from_utf8(bytes.clone()) else {
                 continue;
             };
             let (rewritten, count) = rewrite_wikilinks_in_markdown(
@@ -956,12 +1005,165 @@ impl VaultState {
                 &new_no_ext,
             );
             if count > 0 {
-                atomic_write(&path, &rewritten)?;
+                let rel_path = frontmatter::relative_path(&self.root, &path);
+                let orig_hash = sha256_hex(&bytes);
+                let rewritten_hash = sha256_hex(rewritten.as_bytes());
+                let (bl_meta, bl_body, bl_fm) =
+                    meta_from_content(&rel_path, &rewritten, rewritten_hash, updated_at);
                 updated_backlink_count += count;
+                backlink_plans.push(BacklinkRewritePlan {
+                    abs_path: path,
+                    rel_path,
+                    original_content: raw,
+                    original_hash: orig_hash,
+                    rewritten_content: rewritten,
+                    new_meta: bl_meta,
+                    new_body: bl_body,
+                    new_fm: bl_fm,
+                });
             }
         }
 
-        self.sync_index()?;
+        // --- Phase 2: Write durable rollback journal in index data_dir ---
+        let data_dir = self
+            .db_path
+            .parent()
+            .ok_or_else(|| VaultError::InvalidPath("invalid index directory".into()))?;
+        let journal_path = rename_journal_path_for(data_dir, &self.vault_id);
+        let journal = RenameRollbackJournal {
+            vault_id: self.vault_id.clone(),
+            old_rel: old_rel.clone(),
+            new_rel: new_rel.clone(),
+            old_original_content: old_content.clone(),
+            old_original_hash: old_hash.clone(),
+            backlinks: backlink_plans
+                .iter()
+                .map(|p| RenameJournalBacklinkEntry {
+                    rel_path: p.rel_path.clone(),
+                    original_content: p.original_content.clone(),
+                    original_hash: p.original_hash.clone(),
+                })
+                .collect(),
+        };
+        let journal_json = serde_json::to_string(&journal)
+            .map_err(|e| VaultError::InvalidPath(format!("journal serialize error: {e}")))?;
+        atomic_write(&journal_path, &journal_json)?;
+
+        // --- Phase 3: Staged execution with full rollback on any error ---
+        let mut wrote_new_target = false;
+        let mut removed_old_target = false;
+        let mut modified_backlink_indices: Vec<usize> = Vec::new();
+
+        let step_result = (|| -> Result<(), VaultError> {
+            // Re-verify hashes immediately before mutating files
+            let current_old_bytes = fs::read(&old_abs).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    VaultError::NotFound(old_file_path.to_string())
+                } else {
+                    VaultError::Io(err)
+                }
+            })?;
+            if sha256_hex(&current_old_bytes) != old_hash {
+                return Err(VaultError::Conflict(format!(
+                    "note modified concurrently during rename: {old_rel}"
+                )));
+            }
+            if new_abs != old_abs && new_abs.exists() {
+                return Err(VaultError::Conflict(format!(
+                    "target note already exists: {new_rel}"
+                )));
+            }
+            for plan in &backlink_plans {
+                let cur_bytes = fs::read(&plan.abs_path)?;
+                if sha256_hex(&cur_bytes) != plan.original_hash {
+                    return Err(VaultError::Conflict(format!(
+                        "backlink note modified concurrently during rename: {}",
+                        plan.rel_path
+                    )));
+                }
+            }
+
+            // 1. Write new target note file
+            atomic_write(&new_abs, &rendered_target)?;
+            wrote_new_target = true;
+
+            // 2. Rewrite each planned backlink note atomically
+            for (idx, plan) in backlink_plans.iter().enumerate() {
+                atomic_write(&plan.abs_path, &plan.rewritten_content)?;
+                modified_backlink_indices.push(idx);
+            }
+
+            // 3. Delete old target note file (NEVER ignore removal failures!)
+            if new_abs != old_abs {
+                fs::remove_file(&old_abs)?;
+                removed_old_target = true;
+            }
+
+            // 4. Commit all index & link updates in a single SQLite batch transaction
+            let mut batch_upserts: Vec<(NoteMeta, String, Frontmatter)> =
+                Vec::with_capacity(1 + backlink_plans.len());
+            batch_upserts.push((note_meta.clone(), old_split.body.to_string(), fm.clone()));
+            for plan in &backlink_plans {
+                batch_upserts.push((
+                    plan.new_meta.clone(),
+                    plan.new_body.clone(),
+                    plan.new_fm.clone(),
+                ));
+            }
+            let stale_paths = if !had_existing_uuid && new_abs != old_abs {
+                vec![old_rel.clone()]
+            } else {
+                Vec::new()
+            };
+            db::upsert_notes_batch(&mut self.conn, &batch_upserts, &stale_paths)?;
+
+            Ok(())
+        })();
+
+        // --- Phase 4: Rollback on failure OR commit journal cleanup on success ---
+        if let Err(err) = step_result {
+            let mut rollback_clean = true;
+
+            // 1. Restore modified backlink files in reverse order
+            for &idx in modified_backlink_indices.iter().rev() {
+                let plan = &backlink_plans[idx];
+                if atomic_write(&plan.abs_path, &plan.original_content).is_err() {
+                    rollback_clean = false;
+                }
+            }
+
+            // 2. Restore original note if it was deleted or overwritten in-place
+            if removed_old_target || (wrote_new_target && new_abs == old_abs) {
+                if atomic_write(&old_abs, &old_content).is_err() {
+                    rollback_clean = false;
+                }
+            }
+
+            // 3. Delete newly created target file so duplicate UUIDs never remain
+            if wrote_new_target && new_abs != old_abs && new_abs.exists() {
+                if fs::remove_file(&new_abs).is_err() {
+                    rollback_clean = false;
+                }
+            }
+
+            // 4. Reconcile SQLite index for affected paths
+            let mut affected_paths = vec![old_rel, new_rel];
+            for &idx in &modified_backlink_indices {
+                affected_paths.push(backlink_plans[idx].rel_path.clone());
+            }
+            if self.sync_paths(&affected_paths).is_err() {
+                rollback_clean = false;
+            }
+
+            // Only delete journal if every rollback step succeeded; otherwise keep
+            // it on disk so startup crash recovery completes restoration on reopen.
+            if rollback_clean {
+                let _ = fs::remove_file(&journal_path);
+            }
+            return Err(err);
+        }
+
+        let _ = fs::remove_file(&journal_path);
         Ok(RenameNoteResult {
             note: note_meta,
             updated_backlink_count,
@@ -988,6 +1190,65 @@ impl VaultState {
         )?;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RenameJournalBacklinkEntry {
+    rel_path: String,
+    original_content: String,
+    original_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RenameRollbackJournal {
+    vault_id: String,
+    old_rel: String,
+    new_rel: String,
+    old_original_content: String,
+    old_original_hash: String,
+    backlinks: Vec<RenameJournalBacklinkEntry>,
+}
+
+pub(crate) fn rename_journal_path_for(data_dir: &Path, vault_id: &str) -> PathBuf {
+    data_dir.join(format!(".linknote-rename-journal-{vault_id}.json"))
+}
+
+pub(crate) fn recover_rename_journal_if_present(
+    vault_root: &Path,
+    journal_path: &Path,
+) -> Result<(), VaultError> {
+    if !journal_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(journal_path)?;
+    let journal: RenameRollbackJournal = match serde_json::from_str(&raw) {
+        Ok(j) => j,
+        Err(_) => {
+            // Unparseable partial journal file written before rename began -> safe to discard
+            let _ = fs::remove_file(journal_path);
+            return Ok(());
+        }
+    };
+
+    for entry in journal.backlinks.iter().rev() {
+        if let Ok(abs) = resolve_safe_path(vault_root, &entry.rel_path) {
+            atomic_write(&abs, &entry.original_content)?;
+        }
+    }
+
+    let old_abs = resolve_safe_path(vault_root, &journal.old_rel)?;
+    atomic_write(&old_abs, &journal.old_original_content)?;
+
+    if journal.new_rel != journal.old_rel {
+        if let Ok(new_abs) = resolve_safe_path(vault_root, &journal.new_rel) {
+            if new_abs.exists() {
+                fs::remove_file(&new_abs)?;
+            }
+        }
+    }
+
+    let _ = fs::remove_file(journal_path);
+    Ok(())
 }
 
 fn rewrite_wikilinks_in_markdown(

@@ -49,26 +49,45 @@ fn open_vault(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<VaultInfo, String> {
+    // 1. Initialize new VaultState and VaultWatcher BEFORE acquiring state locks.
     let opened = VaultState::open(Path::new(&root_path)).map_err(|e| e.to_string())?;
     let vault_id = opened.vault_id().to_string();
     let note_count = opened.note_count().map_err(|e| e.to_string())?;
     let watcher_root = opened.root().to_path_buf();
 
-    {
+    let new_watcher = VaultWatcher::start(&watcher_root, move |paths| {
+        let _ = app.emit("vault:changed", VaultChangedPayload { paths });
+    })
+    .ok();
+
+    // 2. Issue 18 Fix: Swap `VaultState` and `VaultWatcher` out of the Mutexes
+    // and release BOTH locks immediately so `join()` never blocks while locked.
+    let old_vault = {
         let mut guard = state
             .vault
             .lock()
             .map_err(|_| "Vault state lock poisoned".to_string())?;
-        *guard = Some(opened);
-    }
+        guard.replace(opened)
+    };
 
-    if let Ok(watcher) = VaultWatcher::start(&watcher_root, move |paths| {
-        let _ = app.emit("vault:changed", VaultChangedPayload { paths });
-    }) {
+    let old_watcher = {
         if let Ok(mut w_guard) = state.watcher.lock() {
-            *w_guard = Some(watcher);
+            match new_watcher {
+                Some(w) => w_guard.replace(w),
+                None => w_guard.take(),
+            }
+        } else {
+            None
         }
+    };
+
+    // 3. Outside all Mutex locks: signal cancellation, kill any active OCR child
+    // process, and join previous background worker/watcher threads cleanly.
+    if let Some(mut prev_vault) = old_vault {
+        prev_vault.shutdown_workers();
+        drop(prev_vault);
     }
+    drop(old_watcher);
 
     Ok(VaultInfo {
         vault_id,

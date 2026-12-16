@@ -16,6 +16,7 @@ pub struct WikiLink {
 
 pub fn init_index_db(db_path: &str) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
@@ -40,6 +41,7 @@ pub fn init_index_db(db_path: &str) -> Result<Connection, rusqlite::Error> {
 
 pub fn init_sync_db(db_path: &str) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS yjs_states (
