@@ -37,11 +37,14 @@ pub enum VaultError {
     Conflict(String),
     #[error("Invalid UTF-8 in note: {0}")]
     InvalidUtf8(String),
+    #[error("Vault mismatch (active={expected}, request={actual})")]
+    VaultMismatch { expected: String, actual: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultInfo {
+    pub vault_id: String,
     pub root_path: String,
     pub note_count: usize,
 }
@@ -86,10 +89,46 @@ pub struct BacklinkItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateNotePayload {
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    #[serde(default)]
+    pub folder_path: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveNotePayload {
+    #[serde(default)]
+    pub vault_id: Option<String>,
     pub file_path: String,
+    #[serde(default)]
+    pub title: Option<String>,
     pub content: String,
     pub expected_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YjsPersistedState {
+    pub note_id: String,
+    pub state_blob: Vec<u8>,
+    pub last_exported_hash: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveYjsStatePayload {
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    pub note_id: String,
+    pub state_blob: Vec<u8>,
+    #[serde(default)]
+    pub last_exported_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +162,8 @@ pub struct NoteMetadataRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNoteMetadataPayload {
+    #[serde(default)]
+    pub vault_id: Option<String>,
     pub file_path: String,
     pub title: Option<String>,
     pub status: Option<String>,
@@ -160,9 +201,11 @@ fn mtime_millis(meta: &fs::Metadata) -> i64 {
 }
 
 pub struct VaultState {
+    vault_id: String,
     root: PathBuf,
     db_path: PathBuf,
     conn: Connection,
+    sync_conn: Connection,
     ocr_provider: Arc<dyn OcrProvider>,
     ocr_worker: OcrWorker,
 }
@@ -200,22 +243,47 @@ impl VaultState {
 
         fs::create_dir_all(data_dir)?;
         let key = sha256_hex(canonical_root.to_string_lossy().as_bytes());
-        let db_path = data_dir.join(format!("{}.db", &key[..24]));
+        let vault_id = key[..24].to_string();
+        let db_path = data_dir.join(format!("{vault_id}.db"));
+        let sync_db_path = data_dir.join(format!("{vault_id}.sync.db"));
         let conn = db::init_index_db(
             db_path
                 .to_str()
                 .ok_or_else(|| VaultError::InvalidPath("invalid index database path".into()))?,
         )?;
+        let sync_conn = db::init_sync_db(
+            sync_db_path
+                .to_str()
+                .ok_or_else(|| VaultError::InvalidPath("invalid sync database path".into()))?,
+        )?;
 
         let mut state = Self {
+            vault_id,
             root: canonical_root,
             db_path,
             conn,
+            sync_conn,
             ocr_provider,
             ocr_worker: OcrWorker::start(),
         };
         state.sync_index()?;
         Ok(state)
+    }
+
+    pub fn vault_id(&self) -> &str {
+        &self.vault_id
+    }
+
+    pub fn check_vault_id(&self, requested: Option<&str>) -> Result<(), VaultError> {
+        if let Some(req) = requested {
+            if req != self.vault_id {
+                return Err(VaultError::VaultMismatch {
+                    expected: self.vault_id.clone(),
+                    actual: req.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -329,7 +397,124 @@ impl VaultState {
         Ok(NoteDocument { meta, content: body })
     }
 
+    pub fn create_note(&mut self, payload: CreateNotePayload) -> Result<NoteDocument, VaultError> {
+        self.check_vault_id(payload.vault_id.as_deref())?;
+
+        let raw_title = normalize_nfc(payload.title.trim());
+        let base_title = if raw_title.is_empty() {
+            "제목 없는 노트".to_string()
+        } else {
+            raw_title
+        };
+        let safe_base_stem: String = base_title
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                _ => c,
+            })
+            .collect();
+
+        let folder_prefix = match payload.folder_path.as_deref() {
+            Some(f) if !f.trim().is_empty() => {
+                let folder_abs = resolve_safe_path(&self.root, f.trim())?;
+                fs::create_dir_all(&folder_abs)?;
+                let folder_abs = resolve_safe_path(&self.root, f.trim())?;
+                Some(frontmatter::relative_path(&self.root, &folder_abs))
+            }
+            _ => None,
+        };
+
+        for attempt in 1usize..=10_000 {
+            let candidate_title = if attempt == 1 {
+                base_title.clone()
+            } else {
+                format!("{base_title} {attempt}")
+            };
+            let candidate_file = if attempt == 1 {
+                format!("{safe_base_stem}.md")
+            } else {
+                format!("{safe_base_stem} {attempt}.md")
+            };
+            let rel_path = match &folder_prefix {
+                Some(folder) => format!("{folder}/{candidate_file}"),
+                None => candidate_file,
+            };
+
+            let target = resolve_safe_path(&self.root, &rel_path)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let target = resolve_safe_path(&self.root, &rel_path)?;
+
+            let id = Uuid::new_v4().to_string();
+            let (mut fm, body) = if let Some(raw_initial) = payload.content.as_deref() {
+                let split = Frontmatter::split(raw_initial);
+                let mut parsed_fm = split.frontmatter;
+                let adjusted_body = if attempt > 1 {
+                    let old_heading = format!("# {base_title}");
+                    if let Some(rest) = split.body.strip_prefix(&old_heading) {
+                        format!("# {candidate_title}{rest}")
+                    } else {
+                        split.body.to_string()
+                    }
+                } else {
+                    split.body.to_string()
+                };
+                if derive_title(&parsed_fm, &rel_path, &adjusted_body) != candidate_title {
+                    parsed_fm.set(
+                        "title",
+                        &format!("\"{}\"", candidate_title.replace('"', "\\\"")),
+                    );
+                }
+                (parsed_fm, adjusted_body)
+            } else {
+                (Frontmatter::default(), format!("# {candidate_title}\n\n"))
+            };
+            fm.set_linknote_id(&id);
+            let file_content = fm.render(&body);
+
+            match OpenOptions::new().write(true).create_new(true).open(&target) {
+                Ok(mut file) => {
+                    if let Err(err) = (|| -> std::io::Result<()> {
+                        file.write_all(file_content.as_bytes())?;
+                        file.sync_all()?;
+                        drop(file);
+                        #[cfg(unix)]
+                        if let Some(parent) = target.parent() {
+                            if let Ok(dir) = File::open(parent) {
+                                let _ = dir.sync_all();
+                            }
+                        }
+                        Ok(())
+                    })() {
+                        let _ = fs::remove_file(&target);
+                        return Err(VaultError::Io(err));
+                    }
+
+                    let hash = sha256_hex(file_content.as_bytes());
+                    let updated_at = now_millis();
+                    let meta = NoteMeta {
+                        id,
+                        file_path: rel_path,
+                        title: derive_title(&fm, target.to_string_lossy().as_ref(), &body),
+                        content_hash: hash,
+                        updated_at,
+                    };
+                    db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm)?;
+                    return Ok(NoteDocument { meta, content: body });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+        }
+
+        Err(VaultError::Conflict(format!(
+            "unable to allocate unique note name for {base_title}"
+        )))
+    }
+
     pub fn save_note(&mut self, payload: SaveNotePayload) -> Result<SaveNoteResult, VaultError> {
+        self.check_vault_id(payload.vault_id.as_deref())?;
         let target = resolve_safe_path(&self.root, &payload.file_path)?;
         let rel_path = frontmatter::relative_path(&self.root, &target);
 
@@ -376,16 +561,31 @@ impl VaultState {
             .or(payload_id)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let mut fm = if payload_split.has_frontmatter {
-            payload_split.frontmatter.clone()
-        } else if let Some(split) = &existing_split {
-            split.frontmatter.clone()
-        } else {
-            Frontmatter::default()
-        };
+        // Start from existing disk frontmatter and MERGE any explicit frontmatter keys
+        // so status, due_date, assignee, tags, and custom user YAML are NEVER wiped!
+        let mut fm = existing_split
+            .as_ref()
+            .map(|s| s.frontmatter.clone())
+            .unwrap_or_default();
+        if payload_split.has_frontmatter {
+            fm.merge_from(&payload_split.frontmatter);
+        }
         fm.set_linknote_id(&id);
 
         let body = payload_split.body.to_string();
+        if let Some(explicit_title) = payload.title.as_deref() {
+            let clean_title = normalize_nfc(explicit_title.trim());
+            if !clean_title.is_empty()
+                && (fm.get("title").is_some()
+                    || derive_title(&fm, &rel_path, &body) != clean_title)
+            {
+                fm.set(
+                    "title",
+                    &format!("\"{}\"", clean_title.replace('"', "\\\"")),
+                );
+            }
+        }
+
         let file_content = fm.render(&body);
 
         if let Some(parent) = target.parent() {
@@ -430,6 +630,7 @@ impl VaultState {
         &mut self,
         payload: UpdateNoteMetadataPayload,
     ) -> Result<NoteMetadataRecord, VaultError> {
+        self.check_vault_id(payload.vault_id.as_deref())?;
         let target = resolve_safe_path(&self.root, &payload.file_path)?;
         let rel_path = frontmatter::relative_path(&self.root, &target);
 
@@ -534,6 +735,7 @@ impl VaultState {
         &mut self,
         payload: SaveAttachmentPayload,
     ) -> Result<AttachmentRecord, VaultError> {
+        self.check_vault_id(payload.vault_id.as_deref())?;
         let (record, abs_target, supports_ocr) =
             attachments::save_attachment_to_folder(&self.root, &mut self.conn, payload)?;
         if supports_ocr {
@@ -560,6 +762,16 @@ impl VaultState {
         old_file_path: &str,
         new_title: &str,
     ) -> Result<RenameNoteResult, VaultError> {
+        self.rename_note_for_vault(None, old_file_path, new_title)
+    }
+
+    pub fn rename_note_for_vault(
+        &mut self,
+        vault_id: Option<&str>,
+        old_file_path: &str,
+        new_title: &str,
+    ) -> Result<RenameNoteResult, VaultError> {
+        self.check_vault_id(vault_id)?;
         let clean_title = normalize_nfc(new_title.trim());
         if clean_title.is_empty() {
             return Err(VaultError::InvalidPath("new title cannot be empty".into()));
@@ -655,6 +867,27 @@ impl VaultState {
             note: note_meta,
             updated_backlink_count,
         })
+    }
+
+    pub fn load_yjs_state(
+        &self,
+        vault_id: Option<&str>,
+        note_id: &str,
+    ) -> Result<Option<YjsPersistedState>, VaultError> {
+        self.check_vault_id(vault_id)?;
+        Ok(db::load_yjs_state(&self.sync_conn, note_id)?)
+    }
+
+    pub fn save_yjs_state(&mut self, payload: SaveYjsStatePayload) -> Result<(), VaultError> {
+        self.check_vault_id(payload.vault_id.as_deref())?;
+        db::save_yjs_state(
+            &self.sync_conn,
+            &payload.note_id,
+            &payload.state_blob,
+            payload.last_exported_hash.as_deref(),
+            now_millis(),
+        )?;
+        Ok(())
     }
 }
 

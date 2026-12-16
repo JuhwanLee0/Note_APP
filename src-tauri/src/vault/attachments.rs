@@ -28,6 +28,8 @@ pub struct AttachmentRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveAttachmentPayload {
+    #[serde(default)]
+    pub vault_id: Option<String>,
     pub note_file_path: String,
     pub file_name: String,
     pub bytes: Vec<u8>,

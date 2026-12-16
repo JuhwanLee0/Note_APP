@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::vault::frontmatter::{normalize_nfc, Frontmatter};
-use crate::vault::{BacklinkItem, NoteMeta, NoteMetadataRecord, SearchResult};
+use crate::vault::{BacklinkItem, NoteMeta, NoteMetadataRecord, SearchResult, YjsPersistedState};
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 const SCHEMA_VERSION: i64 = 2;
@@ -36,6 +36,60 @@ pub fn init_index_db(db_path: &str) -> Result<Connection, rusqlite::Error> {
     }
 
     Ok(conn)
+}
+
+pub fn init_sync_db(db_path: &str) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS yjs_states (
+            note_id TEXT PRIMARY KEY NOT NULL,
+            state_blob BLOB NOT NULL,
+            last_exported_hash TEXT,
+            updated_at INTEGER NOT NULL
+        );",
+    )?;
+    Ok(conn)
+}
+
+pub fn load_yjs_state(
+    conn: &Connection,
+    note_id: &str,
+) -> Result<Option<YjsPersistedState>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT note_id, state_blob, last_exported_hash, updated_at
+         FROM yjs_states
+         WHERE note_id = ?1",
+        params![note_id],
+        |row| {
+            Ok(YjsPersistedState {
+                note_id: row.get(0)?,
+                state_blob: row.get(1)?,
+                last_exported_hash: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn save_yjs_state(
+    conn: &Connection,
+    note_id: &str,
+    state_blob: &[u8],
+    last_exported_hash: Option<&str>,
+    updated_at: i64,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO yjs_states (note_id, state_blob, last_exported_hash, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(note_id) DO UPDATE SET
+            state_blob = excluded.state_blob,
+            last_exported_hash = COALESCE(excluded.last_exported_hash, yjs_states.last_exported_hash),
+            updated_at = excluded.updated_at",
+        params![note_id, state_blob, last_exported_hash, updated_at],
+    )?;
+    Ok(())
 }
 
 pub fn derive_folder_path(file_path: &str) -> String {

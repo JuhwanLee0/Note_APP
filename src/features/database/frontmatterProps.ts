@@ -117,3 +117,73 @@ export function applyFrontmatterProps(
   if (lines.length === 0) return body;
   return `---\n${lines.join('\n')}\n---\n${body}`;
 }
+
+export function splitFrontmatter(raw: string): {
+  hasFrontmatter: boolean;
+  frontmatterBlock: string;
+  lines: string[];
+  body: string;
+} {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*)|$)/);
+  if (!match) {
+    return {
+      hasFrontmatter: false,
+      frontmatterBlock: '',
+      lines: [],
+      body: raw,
+    };
+  }
+  return {
+    hasFrontmatter: true,
+    frontmatterBlock: match[1],
+    lines: match[1].split(/\r?\n/).filter((l) => l.trim().length > 0),
+    body: match[2] ?? '',
+  };
+}
+
+/**
+ * Merges an incoming body (and optional frontmatter / title patch) onto an
+ * existing raw markdown file on disk WITHOUT deleting existing YAML keys.
+ */
+export function mergePreservingFrontmatter(
+  existingRaw: string,
+  incomingContent: string,
+  explicitTitle?: string | null
+): { raw: string; body: string } {
+  const existing = splitFrontmatter(existingRaw);
+  const incoming = splitFrontmatter(incomingContent);
+  const mergedLines = [...existing.lines];
+
+  const upsertLine = (key: string, rawLine: string) => {
+    const idx = mergedLines.findIndex((l) => new RegExp(`^\\s*${key}\\s*:`).test(l));
+    if (idx >= 0) mergedLines[idx] = rawLine;
+    else mergedLines.push(rawLine);
+  };
+
+  if (incoming.hasFrontmatter) {
+    for (const line of incoming.lines) {
+      const colon = line.indexOf(':');
+      if (colon < 0) continue;
+      const key = line.slice(0, colon).trim();
+      if (key) upsertLine(key, line);
+    }
+  }
+
+  const body = incoming.body;
+  if (explicitTitle && explicitTitle.trim().length > 0) {
+    const clean = explicitTitle.trim();
+    const hasTitleKey = mergedLines.some((l) => /^\s*title\s*:/.test(l));
+    const headingMatch = body.match(/^\s*#\s+(.+)$/m);
+    const derivedHeading = headingMatch ? headingMatch[1].trim() : null;
+    if (hasTitleKey || derivedHeading !== clean) {
+      upsertLine('title', `title: "${clean.replace(/"/g, '\\"')}"`);
+    }
+  }
+
+  const raw =
+    mergedLines.length > 0
+      ? `---\n${mergedLines.join('\n')}\n---\n${body}`
+      : body;
+  return { raw, body };
+}
+

@@ -30,6 +30,7 @@ import {
 } from './WikiLinkExtension';
 import { renderTemplate, type NoteTemplate } from '../../features/templates/templateEngine';
 import { vaultAdapter } from '../../lib/vaultAdapter';
+import { useNoteStore } from '../../stores/noteStore';
 import type { NoteDocument } from '../../types';
 
 interface NoteEditorProps {
@@ -513,7 +514,8 @@ export function NoteEditor({
         const saved = await vaultAdapter.saveAttachment(
           note.filePath,
           file.name,
-          new Uint8Array(buffer)
+          new Uint8Array(buffer),
+          useNoteStore.getState().vaultId
         );
         const isImg = saved.mimeType.startsWith('image/');
         const snippet = isImg

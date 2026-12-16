@@ -12,6 +12,7 @@ export interface FolderSyncConfig {
 }
 
 export interface VaultInfo {
+  vaultId: string;
   rootPath: string;
   noteCount: number;
 }
@@ -40,7 +41,15 @@ export interface NoteMetadataRecord {
   updatedAt: number;
 }
 
+export interface CreateNotePayload {
+  vaultId?: string | null;
+  folderPath?: string | null;
+  title: string;
+  content?: string | null;
+}
+
 export interface UpdateNoteMetadataPayload {
+  vaultId?: string | null;
   filePath: string;
   title?: string;
   status?: NoteStatus;
@@ -67,7 +76,9 @@ export interface BacklinkItem {
 }
 
 export interface SaveNotePayload {
+  vaultId?: string | null;
   filePath: string;
+  title?: string | null;
   content: string;
   expectedHash?: string | null;
 }
@@ -92,6 +103,7 @@ export interface AttachmentRecord {
 }
 
 export interface SaveAttachmentPayload {
+  vaultId?: string | null;
   noteFilePath: string;
   fileName: string;
   bytes: number[];
@@ -100,4 +112,18 @@ export interface SaveAttachmentPayload {
 export interface RenameNoteResult {
   note: NoteMeta;
   updatedBacklinkCount: number;
+}
+
+export interface YjsPersistedState {
+  noteId: string;
+  stateBlob: number[];
+  lastExportedHash: string | null;
+  updatedAt: number;
+}
+
+export interface SaveYjsStatePayload {
+  vaultId?: string | null;
+  noteId: string;
+  stateBlob: number[];
+  lastExportedHash?: string | null;
 }

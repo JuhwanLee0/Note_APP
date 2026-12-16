@@ -10,8 +10,9 @@ use tauri::{AppHandle, Emitter, State};
 use vault::attachments::{AttachmentRecord, SaveAttachmentPayload};
 use vault::watcher::VaultWatcher;
 use vault::{
-    BacklinkItem, NoteDocument, NoteMeta, NoteMetadataRecord, RenameNoteResult, SaveNotePayload,
-    SaveNoteResult, SearchResult, UpdateNoteMetadataPayload, VaultInfo, VaultState,
+    BacklinkItem, CreateNotePayload, NoteDocument, NoteMeta, NoteMetadataRecord, RenameNoteResult,
+    SaveNotePayload, SaveNoteResult, SaveYjsStatePayload, SearchResult, UpdateNoteMetadataPayload,
+    VaultInfo, VaultState, YjsPersistedState,
 };
 
 #[derive(Default)]
@@ -41,6 +42,7 @@ fn open_vault(
     state: State<'_, AppState>,
 ) -> Result<VaultInfo, String> {
     let opened = VaultState::open(Path::new(&root_path)).map_err(|e| e.to_string())?;
+    let vault_id = opened.vault_id().to_string();
     let note_count = opened.note_count().map_err(|e| e.to_string())?;
     let watcher_root = opened.root().to_path_buf();
 
@@ -61,6 +63,7 @@ fn open_vault(
     }
 
     Ok(VaultInfo {
+        vault_id,
         root_path,
         note_count,
     })
@@ -74,6 +77,14 @@ fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMeta>, String> {
 #[tauri::command]
 fn read_note(file_path: String, state: State<'_, AppState>) -> Result<NoteDocument, String> {
     with_vault(&state, |vault| vault.read_note(&file_path))
+}
+
+#[tauri::command]
+fn create_note(
+    payload: CreateNotePayload,
+    state: State<'_, AppState>,
+) -> Result<NoteDocument, String> {
+    with_vault(&state, |vault| vault.create_note(payload))
 }
 
 #[tauri::command]
@@ -136,11 +147,33 @@ fn list_attachments(
 
 #[tauri::command]
 fn rename_note(
+    vault_id: Option<String>,
     old_file_path: String,
     new_title: String,
     state: State<'_, AppState>,
 ) -> Result<RenameNoteResult, String> {
-    with_vault(&state, |vault| vault.rename_note(&old_file_path, &new_title))
+    with_vault(&state, |vault| {
+        vault.rename_note_for_vault(vault_id.as_deref(), &old_file_path, &new_title)
+    })
+}
+
+#[tauri::command]
+fn load_yjs_state(
+    vault_id: Option<String>,
+    note_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<YjsPersistedState>, String> {
+    with_vault(&state, |vault| {
+        vault.load_yjs_state(vault_id.as_deref(), &note_id)
+    })
+}
+
+#[tauri::command]
+fn save_yjs_state(
+    payload: SaveYjsStatePayload,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    with_vault(&state, |vault| vault.save_yjs_state(payload))
 }
 
 #[tauri::command]
@@ -158,6 +191,7 @@ pub fn run() {
             open_vault,
             list_notes,
             read_note,
+            create_note,
             save_note,
             search_notes,
             get_backlinks,
@@ -167,6 +201,8 @@ pub fn run() {
             save_attachment,
             list_attachments,
             rename_note,
+            load_yjs_state,
+            save_yjs_state,
             fetch_url_html,
         ])
         .run(tauri::generate_context!())

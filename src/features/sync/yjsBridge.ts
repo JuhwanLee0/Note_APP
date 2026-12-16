@@ -86,24 +86,117 @@ export interface YjsMetadataPatch {
   tags?: string[];
 }
 
+function hasAnyStateVectorEntries(svBytes: Uint8Array): boolean {
+  try {
+    return Y.decodeStateVector(svBytes).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function docHasHistory(doc: Y.Doc): boolean {
+  return Y.decodeStateVector(Y.encodeStateVector(doc)).size > 0;
+}
+
+export interface YjsSessionOptions {
+  vaultId?: string;
+  noteId: string;
+  persistedState?: Uint8Array | null;
+  pendingDiskContent?: string | null;
+  lastExportedHash?: string | null;
+  onPersist?: (stateBlob: Uint8Array, lastExportedHash: string | null) => void;
+}
+
 /**
  * SSOT CRDT document session for a single note inside a synced folder.
+ *
+ * Critical 03 Fix:
+ * - Never inserts local markdown into a fresh Y.Doc on construction.
+ * - Restores persisted Yjs binary snapshot when available so CRDT item IDs
+ *   and state vectors survive restarts without duplicating text.
+ * - When no persisted Yjs state exists, keeps Y.Doc empty until either:
+ *   (a) initial server sync (STEP2) confirms the server room is completely empty,
+ *   (b) `bootstrapBrandNewNote()` is explicitly called for a newly created UUID note, or
+ *   (c) the user performs an explicit offline edit.
  */
 export class YjsNoteSession {
+  readonly vaultId: string;
   readonly noteId: string;
   readonly doc: Y.Doc;
   lastExportedHash: string | null = null;
-  private socket: WebSocket | null = null;
+  divergedBootstrapContent: string | null = null;
 
-  constructor(noteId: string, initialContent?: string) {
-    this.noteId = noteId;
+  private initialized = false;
+  private pendingBootstrapContent: string | null = null;
+  private disposed = false;
+  private socket: WebSocket | null = null;
+  private onPersist?: (stateBlob: Uint8Array, lastExportedHash: string | null) => void;
+
+  constructor(
+    noteIdOrOptions: string | YjsSessionOptions,
+    legacyPendingDiskContent?: string
+  ) {
+    const opts: YjsSessionOptions =
+      typeof noteIdOrOptions === 'string'
+        ? {
+            vaultId: 'default',
+            noteId: noteIdOrOptions,
+            pendingDiskContent: legacyPendingDiskContent ?? null,
+          }
+        : noteIdOrOptions;
+
+    this.vaultId = opts.vaultId ?? 'default';
+    this.noteId = opts.noteId;
     this.doc = new Y.Doc();
-    if (initialContent !== undefined) {
-      this.applyLocalContent(initialContent);
+    this.lastExportedHash = opts.lastExportedHash ?? null;
+    this.onPersist = opts.onPersist;
+
+    if (opts.persistedState && opts.persistedState.byteLength > 0) {
+      Y.applyUpdate(this.doc, opts.persistedState, 'storage');
+      this.initialized = docHasHistory(this.doc);
+      this.pendingBootstrapContent = this.initialized
+        ? null
+        : opts.pendingDiskContent ?? null;
+    } else {
+      this.initialized = false;
+      this.pendingBootstrapContent = opts.pendingDiskContent ?? null;
     }
   }
 
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  get isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  encodePersistedState(): Uint8Array {
+    return Y.encodeStateAsUpdate(this.doc);
+  }
+
+  setLastExportedHash(hash: string | null): void {
+    this.lastExportedHash = hash;
+    if (this.initialized && !this.disposed) {
+      this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+    }
+  }
+
+  /**
+   * Call ONLY when a brand-new note (with a fresh UUID that cannot exist on the server)
+   * is created locally so its initial content becomes the canonical CRDT root.
+   */
+  bootstrapBrandNewNote(initialContent: string): Uint8Array | null {
+    if (this.disposed) return null;
+    this.pendingBootstrapContent = null;
+    this.initialized = true;
+    return this.applyLocalContent(initialContent);
+  }
+
   getContent(): string {
+    if (!this.initialized && !docHasHistory(this.doc)) {
+      return this.pendingBootstrapContent ?? '';
+    }
     return this.doc.getText('content').toString();
   }
 
@@ -125,6 +218,14 @@ export class YjsNoteSession {
   }
 
   applyLocalContent(nextContent: string): Uint8Array | null {
+    if (this.disposed) return null;
+
+    // If uninitialized and offline, user explicitly edited the note locally
+    if (!this.initialized && !docHasHistory(this.doc)) {
+      this.pendingBootstrapContent = null;
+      this.initialized = true;
+    }
+
     const ytext = this.doc.getText('content');
     const prev = ytext.toString();
     if (prev === nextContent) return null;
@@ -135,7 +236,6 @@ export class YjsNoteSession {
     };
     this.doc.on('update', listener);
     this.doc.transact(() => {
-      // Replace minimal differing slice so concurrent edits merge smoothly
       let prefix = 0;
       const minLen = Math.min(prev.length, nextContent.length);
       while (prefix < minLen && prev[prefix] === nextContent[prefix]) prefix += 1;
@@ -156,13 +256,18 @@ export class YjsNoteSession {
     }, 'local');
     this.doc.off('update', listener);
 
-    if (capturedUpdate && this.socket && this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(encodeFrame(TAG_UPDATE, capturedUpdate));
+    if (capturedUpdate) {
+      this.initialized = true;
+      this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        this.socket.send(encodeFrame(TAG_UPDATE, capturedUpdate));
+      }
     }
     return capturedUpdate;
   }
 
   applyLocalMetadata(patch: YjsMetadataPatch): Uint8Array | null {
+    if (this.disposed) return null;
     let capturedUpdate: Uint8Array | null = null;
     const listener = (update: Uint8Array, origin: unknown) => {
       if (origin === 'local') capturedUpdate = update;
@@ -178,27 +283,92 @@ export class YjsNoteSession {
     }, 'local');
     this.doc.off('update', listener);
 
-    if (capturedUpdate && this.socket && this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(encodeFrame(TAG_UPDATE, capturedUpdate));
+    if (capturedUpdate) {
+      this.initialized = true;
+      this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        this.socket.send(encodeFrame(TAG_UPDATE, capturedUpdate));
+      }
     }
     return capturedUpdate;
   }
 
   /**
    * Handles incoming binary protocol frame from sync-server YjsRoom and returns
-   * any response frame (e.g. STEP2 reply to server STEP1) to send back.
+   * any response frame (e.g. STEP2 reply to server STEP1, or initial bootstrap UPDATE
+   * ONLY when the server room is confirmed empty on STEP2).
    */
   handleRemoteFrame(frameBytes: ArrayBuffer | Uint8Array): Uint8Array | null {
+    if (this.disposed) return null;
     const frame = decodeFrame(frameBytes);
     if (!frame) return null;
 
     if (frame.tag === TAG_SYNC_STEP1) {
+      // If server already has CRDT history and we had no persisted Yjs lineage,
+      // do NOT bootstrap local markdown as a duplicate insert!
+      if (!this.initialized && hasAnyStateVectorEntries(frame.payload)) {
+        const pending = this.pendingBootstrapContent;
+        this.pendingBootstrapContent = null;
+        if (pending !== null) {
+          // Remember pending content only to check divergence after STEP2 arrives
+          this.divergedBootstrapContent = pending;
+        }
+      }
       const diff = Y.encodeStateAsUpdate(this.doc, frame.payload);
       return encodeFrame(TAG_SYNC_STEP2, diff);
     }
 
-    if (frame.tag === TAG_SYNC_STEP2 || frame.tag === TAG_UPDATE) {
+    if (frame.tag === TAG_SYNC_STEP2) {
       Y.applyUpdate(this.doc, frame.payload, 'remote');
+      if (docHasHistory(this.doc)) {
+        // Canonical CRDT history received from server/peer!
+        const candidateConflict =
+          this.divergedBootstrapContent ?? this.pendingBootstrapContent;
+        this.pendingBootstrapContent = null;
+        this.initialized = true;
+        const remoteText = this.doc.getText('content').toString();
+        if (
+          candidateConflict &&
+          candidateConflict.trim().length > 0 &&
+          candidateConflict !== remoteText
+        ) {
+          this.divergedBootstrapContent = candidateConflict;
+        } else {
+          this.divergedBootstrapContent = null;
+        }
+        this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+        return null;
+      }
+
+      // Server room is confirmed completely empty AND we have initial local markdown!
+      if (!this.initialized && this.pendingBootstrapContent !== null) {
+        const seed = this.pendingBootstrapContent;
+        this.pendingBootstrapContent = null;
+        this.divergedBootstrapContent = null;
+        this.initialized = true;
+        if (seed.length > 0) {
+          const update = this.applyLocalContent(seed);
+          if (update) {
+            // Note: applyLocalContent already sent over socket if socket is open,
+            // and we also return the frame for direct frame-level callers/tests.
+            if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+              return encodeFrame(TAG_UPDATE, update);
+            }
+          }
+        } else {
+          this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+        }
+      }
+      return null;
+    }
+
+    if (frame.tag === TAG_UPDATE) {
+      Y.applyUpdate(this.doc, frame.payload, 'remote');
+      if (docHasHistory(this.doc)) {
+        this.pendingBootstrapContent = null;
+        this.initialized = true;
+        this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+      }
       return null;
     }
 
@@ -214,9 +384,14 @@ export class YjsNoteSession {
     spaceId: string;
     folderId: string;
     token: string;
-    onRemoteChange: (content: string, meta: YjsMetadataPatch) => void;
+    onRemoteChange: (
+      content: string,
+      meta: YjsMetadataPatch,
+      divergedLocalContent: string | null
+    ) => void;
     onStatusChange?: (status: 'connecting' | 'synced' | 'offline') => void;
   }): void {
+    if (this.disposed) return;
     this.disconnect();
     if (!params.token || !params.spaceId || typeof WebSocket === 'undefined') return;
 
@@ -233,61 +408,117 @@ export class YjsNoteSession {
     this.socket = ws;
 
     ws.onopen = () => {
+      if (this.disposed || this.socket !== ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       params.onStatusChange?.('synced');
       ws.send(this.createStep1Frame());
     };
 
     ws.onmessage = (ev) => {
+      if (this.disposed || this.socket !== ws) return;
       if (typeof ev.data === 'string') return;
       const reply = this.handleRemoteFrame(ev.data as ArrayBuffer);
-      if (reply && ws.readyState === WebSocket.OPEN) {
+      if (reply && !this.disposed && ws.readyState === WebSocket.OPEN) {
         ws.send(reply);
       }
-      params.onRemoteChange(this.getContent(), this.getMetadata());
+      if (!this.disposed && this.initialized) {
+        const diverged = this.divergedBootstrapContent;
+        this.divergedBootstrapContent = null;
+        params.onRemoteChange(this.getContent(), this.getMetadata(), diverged);
+      }
     };
 
     ws.onclose = () => {
       if (this.socket === ws) {
         this.socket = null;
-        params.onStatusChange?.('offline');
+        if (!this.disposed) {
+          params.onStatusChange?.('offline');
+        }
       }
     };
   }
 
   disconnect(): void {
     if (this.socket) {
+      const ws = this.socket;
+      this.socket = null;
       try {
-        this.socket.close();
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.close();
       } catch {
         // ignore close errors
       }
-      this.socket = null;
     }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.onPersist = undefined;
+    this.disconnect();
   }
 }
 
-class SyncManager {
+export class SyncManager {
+  private activeVaultId: string | null = null;
   private sessions = new Map<string, YjsNoteSession>();
 
-  getOrCreateSession(noteId: string, initialContent?: string): YjsNoteSession {
-    const existing = this.sessions.get(noteId);
-    if (existing) return existing;
-    const session = new YjsNoteSession(noteId, initialContent);
-    this.sessions.set(noteId, session);
+  get currentVaultId(): string | null {
+    return this.activeVaultId;
+  }
+
+  /**
+   * Critical 04 Fix:
+   * Immediately disposes all WebSockets and Yjs sessions from the previous Vault
+   * before activating the new Vault.
+   */
+  switchVault(vaultId: string | null): void {
+    this.disconnectAll();
+    this.activeVaultId = vaultId;
+  }
+
+  getSession(vaultId: string, noteId: string): YjsNoteSession | undefined {
+    if (this.activeVaultId && this.activeVaultId !== vaultId) return undefined;
+    return this.sessions.get(`${vaultId}:${noteId}`);
+  }
+
+  getOrCreateSession(options: YjsSessionOptions): YjsNoteSession {
+    const vaultId = options.vaultId ?? this.activeVaultId ?? 'default';
+    if (this.activeVaultId !== null && this.activeVaultId !== vaultId) {
+      // Switching implicitly tears down stale vault sessions first
+      this.switchVault(vaultId);
+    } else if (this.activeVaultId === null) {
+      this.activeVaultId = vaultId;
+    }
+
+    const key = `${vaultId}:${options.noteId}`;
+    const existing = this.sessions.get(key);
+    if (existing && !existing.isDisposed) return existing;
+
+    const session = new YjsNoteSession({ ...options, vaultId });
+    this.sessions.set(key, session);
     return session;
   }
 
-  disconnectNote(noteId: string): void {
-    const session = this.sessions.get(noteId);
+  disconnectNote(vaultId: string, noteId: string): void {
+    const key = `${vaultId}:${noteId}`;
+    const session = this.sessions.get(key);
     if (session) {
-      session.disconnect();
-      this.sessions.delete(noteId);
+      session.dispose();
+      this.sessions.delete(key);
     }
   }
 
   disconnectAll(): void {
     for (const s of this.sessions.values()) {
-      s.disconnect();
+      s.dispose();
     }
     this.sessions.clear();
   }

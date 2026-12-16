@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   AttachmentRecord,
   BacklinkItem,
+  CreateNotePayload,
   NoteDocument,
   NoteMeta,
   NoteMetadataRecord,
@@ -9,9 +10,11 @@ import type {
   SaveAttachmentPayload,
   SaveNotePayload,
   SaveNoteResult,
+  SaveYjsStatePayload,
   SearchResult,
   UpdateNoteMetadataPayload,
   VaultInfo,
+  YjsPersistedState,
 } from '../types';
 
 export const ipc = {
@@ -22,6 +25,9 @@ export const ipc = {
 
   readNote: (filePath: string) =>
     invoke<NoteDocument>('read_note', { filePath }),
+
+  createNote: (payload: CreateNotePayload) =>
+    invoke<NoteDocument>('create_note', { payload }),
 
   saveNote: (payload: SaveNotePayload) =>
     invoke<SaveNoteResult>('save_note', { payload }),
@@ -50,8 +56,25 @@ export const ipc = {
       folderPath: folderPath ?? null,
     }),
 
-  renameNote: (oldFilePath: string, newTitle: string) =>
-    invoke<RenameNoteResult>('rename_note', { oldFilePath, newTitle }),
+  renameNote: (
+    oldFilePath: string,
+    newTitle: string,
+    vaultId?: string | null
+  ) =>
+    invoke<RenameNoteResult>('rename_note', {
+      vaultId: vaultId ?? null,
+      oldFilePath,
+      newTitle,
+    }),
+
+  loadYjsState: (noteId: string, vaultId?: string | null) =>
+    invoke<YjsPersistedState | null>('load_yjs_state', {
+      vaultId: vaultId ?? null,
+      noteId,
+    }),
+
+  saveYjsState: (payload: SaveYjsStatePayload) =>
+    invoke<void>('save_yjs_state', { payload }),
 
   fetchUrlHtml: (url: string) =>
     invoke<string>('fetch_url_html', { url }),

@@ -135,6 +135,28 @@ impl Frontmatter {
         self.lines.push(rendered);
     }
 
+    /// Merge keys from `other` into `self`, preserving all existing keys/comments
+    /// in `self` that are not explicitly present in `other`.
+    pub fn merge_from(&mut self, other: &Frontmatter) {
+        for other_line in &other.lines {
+            if let Some((other_key, _)) = split_key_value(other_line) {
+                let mut replaced = false;
+                for self_line in &mut self.lines {
+                    if let Some((self_key, _)) = split_key_value(self_line) {
+                        if self_key == other_key {
+                            *self_line = other_line.clone();
+                            replaced = true;
+                            break;
+                        }
+                    }
+                }
+                if !replaced {
+                    self.lines.push(other_line.clone());
+                }
+            }
+        }
+    }
+
     pub fn linknote_id(&self) -> Option<String> {
         let raw = self.get("linknote_id")?;
         uuid::Uuid::parse_str(raw.trim())

@@ -3,7 +3,9 @@ import { ipc } from './ipc';
 import {
   applyFrontmatterProps,
   deriveFolderPath,
+  mergePreservingFrontmatter,
   parseFrontmatterProps,
+  splitFrontmatter,
   type NoteMetadataRecord,
 } from '../features/database/frontmatterProps';
 import {
@@ -13,16 +15,20 @@ import {
 } from '../features/links/wikiLinkParser';
 import type {
   AttachmentRecord,
+  CreateNotePayload,
   NoteDocument,
   NoteMeta,
   RenameNoteResult,
+  SaveYjsStatePayload,
   SearchResult,
   UpdateNoteMetadataPayload,
   VaultInfo,
+  YjsPersistedState,
 } from '../types';
 
-const STORAGE_KEY = 'linknote_demo_vault_v2';
-const ATTACHMENTS_KEY = 'linknote_demo_attachments_v1';
+const STORAGE_PREFIX = 'linknote_demo_vault_v3:';
+const YJS_STORAGE_PREFIX = 'linknote_demo_yjs_v1:';
+const ATTACHMENTS_PREFIX = 'linknote_demo_attachments_v2:';
 const LAST_VAULT_KEY = 'linknote_last_vault_path';
 
 export class SaveConflictError extends Error {
@@ -31,6 +37,17 @@ export class SaveConflictError extends Error {
     super(`파일이 외부에서 변경되었습니다: ${serverNote.filePath}`);
     this.name = 'SaveConflictError';
     this.serverNote = serverNote;
+  }
+}
+
+export class VaultMismatchError extends Error {
+  readonly expectedVaultId: string;
+  readonly actualVaultId: string;
+  constructor(expectedVaultId: string, actualVaultId: string) {
+    super(`Vault mismatch (active=${expectedVaultId}, request=${actualVaultId})`);
+    this.name = 'VaultMismatchError';
+    this.expectedVaultId = expectedVaultId;
+    this.actualVaultId = actualVaultId;
   }
 }
 
@@ -65,11 +82,44 @@ function simpleHash(input: string): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
-function injectTitleFrontmatter(content: string, title: string): string {
-  return applyFrontmatterProps(content, { title });
+function deriveDemoVaultId(rootPath: string): string {
+  const norm = (rootPath || '~/Documents/LinkNote-Demo').trim();
+  return `demo-${simpleHash(norm)}`;
 }
 
-function createSeedNotes(): NoteDocument[] {
+interface StoredDemoNote {
+  id: string;
+  filePath: string;
+  title: string;
+  rawContent: string;
+  contentHash: string;
+  updatedAt: number;
+}
+
+let activeDemoVaultId = deriveDemoVaultId('~/Documents/LinkNote-Demo');
+const memoryDemoVaults = new Map<string, StoredDemoNote[]>();
+const memoryDemoYjs = new Map<string, YjsPersistedState>();
+
+function checkDemoVaultId(requested?: string | null): string {
+  if (requested && requested !== activeDemoVaultId) {
+    throw new VaultMismatchError(activeDemoVaultId, requested);
+  }
+  return activeDemoVaultId;
+}
+
+function toNoteDocument(stored: StoredDemoNote): NoteDocument {
+  const split = splitFrontmatter(stored.rawContent);
+  return {
+    id: stored.id,
+    filePath: stored.filePath,
+    title: stored.title,
+    content: split.body,
+    contentHash: stored.contentHash,
+    updatedAt: stored.updatedAt,
+  };
+}
+
+function createSeedStoredNotes(): StoredDemoNote[] {
   const now = Date.now();
   const today = new Date();
   const fmt = (offsetDays: number) => {
@@ -79,12 +129,13 @@ function createSeedNotes(): NoteDocument[] {
     ).padStart(2, '0')}`;
   };
 
-  const docs: Array<{ id: string; filePath: string; title: string; content: string }> = [
+  const docs: Array<{ id: string; filePath: string; title: string; rawContent: string }> = [
     {
       id: 'note-1',
       filePath: '회의록/선교회 주간 회의록.md',
       title: '선교회 주간 회의록',
-      content: `---
+      rawContent: `---
+linknote_id: "11111111-1111-4111-8111-000000000001"
 status: "진행중"
 due_date: "${fmt(2)}"
 assignee: "김간사"
@@ -108,7 +159,8 @@ tags: ["회의", "선교"]
       id: 'note-2',
       filePath: '기도/2026 기도제목.md',
       title: '2026 기도제목',
-      content: `---
+      rawContent: `---
+linknote_id: "11111111-1111-4111-8111-000000000002"
 status: "대기"
 due_date: "${fmt(5)}"
 assignee: "중보팀"
@@ -127,7 +179,8 @@ tags: ["기도", "공동체"]
       id: 'note-3',
       filePath: '사역/전도팀 사역 계획.md',
       title: '전도팀 사역 계획',
-      content: `---
+      rawContent: `---
+linknote_id: "11111111-1111-4111-8111-000000000003"
 status: "진행중"
 due_date: "${fmt(7)}"
 assignee: "박리더"
@@ -148,7 +201,8 @@ tags: ["전도", "캠퍼스"]
       id: 'note-4',
       filePath: '말씀/로마서 12장 설교 노트.md',
       title: '로마서 12장 설교 노트',
-      content: `---
+      rawContent: `---
+linknote_id: "11111111-1111-4111-8111-000000000004"
 status: "완료"
 due_date: "${fmt(-2)}"
 assignee: "이목사"
@@ -168,47 +222,65 @@ tags: ["설교", "로마서"]
 
   return docs.map((d, idx) => ({
     ...d,
-    contentHash: simpleHash(d.content),
+    contentHash: simpleHash(d.rawContent),
     updatedAt: now - idx * 60_000,
   }));
 }
 
-function loadDemoNotes(): NoteDocument[] {
-  if (typeof localStorage === 'undefined') return createSeedNotes();
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const seed = createSeedNotes();
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
-      return seed;
+function loadDemoStoredNotes(vaultId = activeDemoVaultId): StoredDemoNote[] {
+  const key = `${STORAGE_PREFIX}${vaultId}`;
+  if (typeof localStorage === 'undefined') {
+    if (!memoryDemoVaults.has(vaultId)) {
+      const initial =
+        vaultId === deriveDemoVaultId('~/Documents/LinkNote-Demo')
+          ? createSeedStoredNotes()
+          : [];
+      memoryDemoVaults.set(vaultId, initial);
     }
-    return JSON.parse(raw) as NoteDocument[];
+    return memoryDemoVaults.get(vaultId)!.map((n) => ({ ...n }));
+  }
+
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) {
+      const initial =
+        vaultId === deriveDemoVaultId('~/Documents/LinkNote-Demo')
+          ? createSeedStoredNotes()
+          : [];
+      localStorage.setItem(key, JSON.stringify(initial));
+      return initial;
+    }
+    return JSON.parse(raw) as StoredDemoNote[];
   } catch {
-    return createSeedNotes();
+    return createSeedStoredNotes();
   }
 }
 
-function saveDemoNotes(notes: NoteDocument[]): void {
+function saveDemoStoredNotes(notes: StoredDemoNote[], vaultId = activeDemoVaultId): void {
+  memoryDemoVaults.set(
+    vaultId,
+    notes.map((n) => ({ ...n }))
+  );
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
+    localStorage.setItem(`${STORAGE_PREFIX}${vaultId}`, JSON.stringify(notes));
   } catch {
     // Ignore storage quota errors in demo mode
   }
 }
 
-function toDemoMetadata(note: NoteDocument): NoteMetadataRecord {
-  const props = parseFrontmatterProps(note.content);
+function toDemoMetadata(stored: StoredDemoNote): NoteMetadataRecord {
+  const props = parseFrontmatterProps(stored.rawContent);
   return {
-    noteId: note.id,
-    filePath: note.filePath,
-    folderPath: deriveFolderPath(note.filePath),
-    title: note.title,
+    noteId: stored.id,
+    filePath: stored.filePath,
+    folderPath: deriveFolderPath(stored.filePath),
+    title: stored.title,
     status: props.status,
     dueDate: props.dueDate,
     assignee: props.assignee,
     tags: props.tags,
-    updatedAt: note.updatedAt,
+    updatedAt: stored.updatedAt,
   };
 }
 
@@ -237,39 +309,97 @@ export const vaultAdapter = {
       return { info, notes };
     }
 
-    const notes = loadDemoNotes();
+    const cleanRoot = rootPath || '~/Documents/LinkNote-Demo';
+    const vaultId = deriveDemoVaultId(cleanRoot);
+    activeDemoVaultId = vaultId;
+    const stored = loadDemoStoredNotes(vaultId);
+    const notes = stored.map(toNoteDocument);
     return {
-      info: { rootPath: rootPath || '~/Documents/LinkNote-Demo', noteCount: notes.length },
+      info: {
+        vaultId,
+        rootPath: cleanRoot,
+        noteCount: notes.length,
+      },
       notes,
     };
   },
 
   async listNoteMetadata(
     folderPath?: string | null,
-    notesSnapshot?: NoteDocument[]
+    _notesSnapshot?: NoteDocument[]
   ): Promise<NoteMetadataRecord[]> {
     if (isTauriEnv()) {
       return ipc.listNoteMetadata(folderPath);
     }
 
-    const notes = notesSnapshot ?? loadDemoNotes();
-    return notes
+    const stored = loadDemoStoredNotes(activeDemoVaultId);
+    return stored
       .map(toDemoMetadata)
       .filter((m) => (folderPath ? m.folderPath === folderPath : true));
   },
 
-  async listFolders(notesSnapshot?: NoteDocument[]): Promise<string[]> {
+  async listFolders(_notesSnapshot?: NoteDocument[]): Promise<string[]> {
     if (isTauriEnv()) {
       return ipc.listFolders();
     }
 
-    const notes = notesSnapshot ?? loadDemoNotes();
+    const stored = loadDemoStoredNotes(activeDemoVaultId);
     const set = new Set<string>();
-    for (const n of notes) {
+    for (const n of stored) {
       const fp = deriveFolderPath(n.filePath);
       if (fp) set.add(fp);
     }
     return Array.from(set).sort();
+  },
+
+  async createNote(payload: CreateNotePayload): Promise<NoteDocument> {
+    if (isTauriEnv()) {
+      return ipc.createNote(payload);
+    }
+
+    const vaultId = checkDemoVaultId(payload.vaultId);
+    const stored = loadDemoStoredNotes(vaultId);
+    const baseTitle = payload.title.normalize('NFC').trim() || '제목 없는 노트';
+    const safeStem = baseTitle.replace(/[\\/:*?"<>|]/g, '-');
+    const folder = payload.folderPath?.trim().replace(/^\/+|\/+$/g, '') || '';
+
+    let attempt = 1;
+    let candidateTitle = baseTitle;
+    let relPath = folder ? `${folder}/${safeStem}.md` : `${safeStem}.md`;
+    const existingPaths = new Set(stored.map((n) => n.filePath.toLowerCase()));
+
+    while (existingPaths.has(relPath.toLowerCase())) {
+      attempt += 1;
+      candidateTitle = `${baseTitle} ${attempt}`;
+      const fileName = `${safeStem} ${attempt}.md`;
+      relPath = folder ? `${folder}/${fileName}` : fileName;
+    }
+
+    const id = `note-${crypto.randomUUID()}`;
+    const rawInitial = payload.content ?? `# ${candidateTitle}\n\n`;
+    const split = splitFrontmatter(rawInitial);
+    let body = split.body;
+    if (attempt > 1 && body.startsWith(`# ${baseTitle}`)) {
+      body = `# ${candidateTitle}${body.slice(`# ${baseTitle}`.length)}`;
+    }
+    const baseRaw = split.hasFrontmatter
+      ? `---\nlinknote_id: "${id}"\n${split.lines.join('\n')}\n---\n${body}`
+      : `---\nlinknote_id: "${id}"\n---\n${body}`;
+    const merged = mergePreservingFrontmatter(baseRaw, body, candidateTitle);
+
+    const now = Date.now();
+    const record: StoredDemoNote = {
+      id,
+      filePath: relPath,
+      title: candidateTitle,
+      rawContent: merged.raw,
+      contentHash: simpleHash(merged.raw),
+      updatedAt: now,
+    };
+
+    stored.unshift(record);
+    saveDemoStoredNotes(stored, vaultId);
+    return toNoteDocument(record);
   },
 
   async updateNoteMetadata(
@@ -279,41 +409,55 @@ export const vaultAdapter = {
       return ipc.updateNoteMetadata(payload);
     }
 
-    const notes = loadDemoNotes();
-    const idx = notes.findIndex((n) => n.filePath === payload.filePath);
+    const vaultId = checkDemoVaultId(payload.vaultId);
+    const stored = loadDemoStoredNotes(vaultId);
+    const idx = stored.findIndex((n) => n.filePath === payload.filePath);
     if (idx < 0) throw new Error(`Note not found: ${payload.filePath}`);
-    const note = notes[idx];
-    const nextContent = applyFrontmatterProps(note.content, {
+    const note = stored[idx];
+
+    if (payload.expectedHash && payload.expectedHash !== note.contentHash) {
+      throw new SaveConflictError({
+        id: note.id,
+        filePath: note.filePath,
+        title: note.title,
+        contentHash: note.contentHash,
+        updatedAt: note.updatedAt,
+      });
+    }
+
+    const nextRaw = applyFrontmatterProps(note.rawContent, {
       title: payload.title,
       status: payload.status,
       dueDate: payload.dueDate,
       assignee: payload.assignee,
       tags: payload.tags,
     });
-    const updated: NoteDocument = {
+    const updated: StoredDemoNote = {
       ...note,
       title: payload.title ?? note.title,
-      content: nextContent,
-      contentHash: simpleHash(nextContent),
+      rawContent: nextRaw,
+      contentHash: simpleHash(nextRaw),
       updatedAt: Date.now(),
     };
-    notes[idx] = updated;
-    saveDemoNotes(notes);
+    stored[idx] = updated;
+    saveDemoStoredNotes(stored, vaultId);
     return toDemoMetadata(updated);
   },
 
   async saveNote(
     filePath: string,
-    title: string,
+    title: string | undefined,
     content: string,
     existingId?: string,
-    expectedHash?: string | null
+    expectedHash?: string | null,
+    vaultId?: string | null
   ): Promise<NoteDocument> {
     if (isTauriEnv()) {
-      const contentWithTitle = injectTitleFrontmatter(content, title);
       const res = await ipc.saveNote({
+        vaultId: vaultId ?? null,
         filePath,
-        content: contentWithTitle,
+        title: title ?? null,
+        content,
         expectedHash: expectedHash ?? null,
       });
       if (res.conflict) {
@@ -323,28 +467,38 @@ export const vaultAdapter = {
       return reloaded;
     }
 
-    const notes = loadDemoNotes();
-    const now = Date.now();
-    const contentHash = simpleHash(content);
-    const idx = notes.findIndex((n) => n.id === existingId || n.filePath === filePath);
+    const checkedVault = checkDemoVaultId(vaultId);
+    const stored = loadDemoStoredNotes(checkedVault);
+    const idx = stored.findIndex((n) => n.id === existingId || n.filePath === filePath);
+    if (idx < 0) {
+      throw new Error(`Note does not exist for update: ${filePath} (use createNote instead)`);
+    }
 
-    const updated: NoteDocument = {
-      id: idx >= 0 ? notes[idx].id : existingId ?? `note-${crypto.randomUUID().slice(0, 8)}`,
-      filePath,
-      title,
-      content,
-      contentHash,
+    const existing = stored[idx];
+    if (expectedHash && expectedHash !== existing.contentHash) {
+      throw new SaveConflictError({
+        id: existing.id,
+        filePath: existing.filePath,
+        title: existing.title,
+        contentHash: existing.contentHash,
+        updatedAt: existing.updatedAt,
+      });
+    }
+
+    const merged = mergePreservingFrontmatter(existing.rawContent, content, title ?? null);
+    const nextTitle = title?.trim() || existing.title;
+    const now = Date.now();
+    const updated: StoredDemoNote = {
+      ...existing,
+      title: nextTitle,
+      rawContent: merged.raw,
+      contentHash: simpleHash(merged.raw),
       updatedAt: now,
     };
 
-    if (idx >= 0) {
-      notes[idx] = updated;
-    } else {
-      notes.unshift(updated);
-    }
-
-    saveDemoNotes(notes);
-    return updated;
+    stored[idx] = updated;
+    saveDemoStoredNotes(stored, checkedVault);
+    return toNoteDocument(updated);
   },
 
   async searchNotes(query: string, notesSnapshot?: NoteDocument[]): Promise<SearchResult[]> {
@@ -355,7 +509,7 @@ export const vaultAdapter = {
       return ipc.searchNotes(query);
     }
 
-    const notes = notesSnapshot ?? loadDemoNotes();
+    const notes = notesSnapshot ?? loadDemoStoredNotes(activeDemoVaultId).map(toNoteDocument);
     const results: SearchResult[] = [];
 
     for (const note of notes) {
@@ -405,16 +559,19 @@ export const vaultAdapter = {
   async saveAttachment(
     noteFilePath: string,
     fileName: string,
-    bytes: Uint8Array
+    bytes: Uint8Array,
+    vaultId?: string | null
   ): Promise<AttachmentRecord> {
     if (isTauriEnv()) {
       return ipc.saveAttachment({
+        vaultId: vaultId ?? null,
         noteFilePath,
         fileName,
         bytes: Array.from(bytes),
       });
     }
 
+    const checkedVault = checkDemoVaultId(vaultId);
     const folderPath = deriveFolderPath(noteFilePath);
     const hashBuffer =
       typeof crypto !== 'undefined' && crypto.subtle
@@ -428,7 +585,9 @@ export const vaultAdapter = {
     const dot = fileName.lastIndexOf('.');
     const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
     const ext = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : '';
-    const storedName = ext ? `${stem}-${sha256.slice(0, 8)}.${ext}` : `${stem}-${sha256.slice(0, 8)}`;
+    const storedName = ext
+      ? `${stem}-${sha256.slice(0, 8)}.${ext}`
+      : `${stem}-${sha256.slice(0, 8)}`;
     const relPath = folderPath ? `${folderPath}/assets/${storedName}` : `assets/${storedName}`;
     const record: AttachmentRecord = {
       id: `att-${sha256.slice(0, 12)}`,
@@ -437,21 +596,26 @@ export const vaultAdapter = {
       markdownLink: `assets/${storedName}`,
       folderPath,
       sha256,
-      mimeType: ext === 'pdf' ? 'application/pdf' : ext ? `image/${ext}` : 'application/octet-stream',
+      mimeType:
+        ext === 'pdf'
+          ? 'application/pdf'
+          : ext
+          ? `image/${ext}`
+          : 'application/octet-stream',
       sizeBytes: bytes.byteLength,
-      ocrStatus: ext === 'pdf' || ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'done' : 'skipped',
+      ocrStatus:
+        ext === 'pdf' || ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'done' : 'skipped',
       ocrText: '',
       updatedAt: Date.now(),
     };
 
     if (typeof localStorage !== 'undefined') {
       try {
-        const existing: AttachmentRecord[] = JSON.parse(
-          localStorage.getItem(ATTACHMENTS_KEY) ?? '[]'
-        );
+        const key = `${ATTACHMENTS_PREFIX}${checkedVault}`;
+        const existing: AttachmentRecord[] = JSON.parse(localStorage.getItem(key) ?? '[]');
         const filtered = existing.filter((a) => a.relPath !== record.relPath);
         filtered.unshift(record);
-        localStorage.setItem(ATTACHMENTS_KEY, JSON.stringify(filtered));
+        localStorage.setItem(key, JSON.stringify(filtered));
       } catch {
         // ignore quota errors
       }
@@ -465,23 +629,29 @@ export const vaultAdapter = {
     }
     if (typeof localStorage === 'undefined') return [];
     try {
-      const all: AttachmentRecord[] = JSON.parse(localStorage.getItem(ATTACHMENTS_KEY) ?? '[]');
+      const key = `${ATTACHMENTS_PREFIX}${activeDemoVaultId}`;
+      const all: AttachmentRecord[] = JSON.parse(localStorage.getItem(key) ?? '[]');
       return folderPath ? all.filter((a) => a.folderPath === folderPath) : all;
     } catch {
       return [];
     }
   },
 
-  async renameNote(oldFilePath: string, newTitle: string): Promise<RenameNoteResult> {
+  async renameNote(
+    oldFilePath: string,
+    newTitle: string,
+    vaultId?: string | null
+  ): Promise<RenameNoteResult> {
     if (isTauriEnv()) {
-      return ipc.renameNote(oldFilePath, newTitle);
+      return ipc.renameNote(oldFilePath, newTitle, vaultId);
     }
 
-    const notes = loadDemoNotes();
-    const targetIdx = notes.findIndex((n) => n.filePath === oldFilePath);
+    const checkedVault = checkDemoVaultId(vaultId);
+    const stored = loadDemoStoredNotes(checkedVault);
+    const targetIdx = stored.findIndex((n) => n.filePath === oldFilePath);
     if (targetIdx < 0) throw new Error(`Note not found: ${oldFilePath}`);
 
-    const oldNote = notes[targetIdx];
+    const oldNote = stored[targetIdx];
     const cleanTitle = newTitle.trim();
     if (!cleanTitle) throw new Error('제목이 비어 있습니다');
 
@@ -491,25 +661,26 @@ export const vaultAdapter = {
     const oldNoExt = oldFilePath.replace(/\.md$/i, '');
     const newNoExt = newFilePath.replace(/\.md$/i, '');
 
-    if (newFilePath !== oldFilePath && notes.some((n) => n.filePath === newFilePath)) {
+    if (newFilePath !== oldFilePath && stored.some((n) => n.filePath === newFilePath)) {
       throw new Error(`이미 존재하는 파일입니다: ${newFilePath}`);
     }
 
-    const updatedTarget: NoteDocument = {
+    const nextRaw = applyFrontmatterProps(oldNote.rawContent, { title: cleanTitle });
+    const updatedTarget: StoredDemoNote = {
       ...oldNote,
       filePath: newFilePath,
       title: cleanTitle,
-      content: applyFrontmatterProps(oldNote.content, { title: cleanTitle }),
+      rawContent: nextRaw,
+      contentHash: simpleHash(nextRaw),
       updatedAt: Date.now(),
     };
-    updatedTarget.contentHash = simpleHash(updatedTarget.content);
-    notes[targetIdx] = updatedTarget;
+    stored[targetIdx] = updatedTarget;
 
     let updatedBacklinkCount = 0;
-    for (let i = 0; i < notes.length; i += 1) {
+    for (let i = 0; i < stored.length; i += 1) {
       if (i === targetIdx) continue;
       const res = rewriteWikiLinks(
-        notes[i].content,
+        stored[i].rawContent,
         oldNote.title,
         cleanTitle,
         oldNoExt,
@@ -517,17 +688,72 @@ export const vaultAdapter = {
       );
       if (res.replacements > 0) {
         updatedBacklinkCount += res.replacements;
-        notes[i] = {
-          ...notes[i],
-          content: res.content,
+        stored[i] = {
+          ...stored[i],
+          rawContent: res.content,
           contentHash: simpleHash(res.content),
           updatedAt: Date.now(),
         };
       }
     }
 
-    saveDemoNotes(notes);
-    return { note: this.toMeta(updatedTarget), updatedBacklinkCount };
+    saveDemoStoredNotes(stored, checkedVault);
+    return {
+      note: {
+        id: updatedTarget.id,
+        filePath: updatedTarget.filePath,
+        title: updatedTarget.title,
+        contentHash: updatedTarget.contentHash,
+        updatedAt: updatedTarget.updatedAt,
+      },
+      updatedBacklinkCount,
+    };
+  },
+
+  async loadYjsState(
+    noteId: string,
+    vaultId?: string | null
+  ): Promise<YjsPersistedState | null> {
+    if (isTauriEnv()) {
+      return ipc.loadYjsState(noteId, vaultId);
+    }
+
+    const checkedVault = checkDemoVaultId(vaultId);
+    const key = `${YJS_STORAGE_PREFIX}${checkedVault}:${noteId}`;
+    if (memoryDemoYjs.has(key)) {
+      return memoryDemoYjs.get(key)!;
+    }
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as YjsPersistedState) : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async saveYjsState(payload: SaveYjsStatePayload): Promise<void> {
+    if (isTauriEnv()) {
+      return ipc.saveYjsState(payload);
+    }
+
+    const checkedVault = checkDemoVaultId(payload.vaultId);
+    const key = `${YJS_STORAGE_PREFIX}${checkedVault}:${payload.noteId}`;
+    const prev = memoryDemoYjs.get(key);
+    const record: YjsPersistedState = {
+      noteId: payload.noteId,
+      stateBlob: payload.stateBlob,
+      lastExportedHash: payload.lastExportedHash ?? prev?.lastExportedHash ?? null,
+      updatedAt: Date.now(),
+    };
+    memoryDemoYjs.set(key, record);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(key, JSON.stringify(record));
+      } catch {
+        // ignore quota errors
+      }
+    }
   },
 
   async fetchUrlHtml(url: string): Promise<string> {

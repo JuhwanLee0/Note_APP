@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 import {
-  applyFrontmatterProps,
   deriveFolderPath,
   type NoteMetadataRecord,
 } from '../features/database/frontmatterProps';
@@ -13,17 +12,22 @@ import { useFolderSyncStore } from '../features/sync/folderSyncStore';
 import {
   detectExternalDiskConflict,
   syncManager,
+  type YjsNoteSession,
 } from '../features/sync/yjsBridge';
 import { DEFAULT_TEMPLATES } from '../features/templates/defaultTemplates';
 import { renderTemplate, type NoteTemplate } from '../features/templates/templateEngine';
 import {
   SaveConflictError,
+  VaultMismatchError,
   getSavedVaultPath,
   vaultAdapter,
 } from '../lib/vaultAdapter';
 import type { NoteDocument, UpdateNoteMetadataPayload } from '../types';
 
+let vaultSwitchEpoch = 0;
+
 interface NoteState {
+  vaultId: string | null;
   vaultPath: string;
   vaultReady: boolean;
   notes: NoteDocument[];
@@ -52,16 +56,65 @@ interface NoteState {
   updateActiveContent: (content: string, title?: string) => Promise<void>;
   updateMetadata: (
     noteId: string,
-    patch: Omit<UpdateNoteMetadataPayload, 'filePath' | 'expectedHash'>
+    patch: Omit<UpdateNoteMetadataPayload, 'filePath' | 'expectedHash' | 'vaultId'>
   ) => Promise<void>;
   renameActiveNote: (newTitle: string) => Promise<number>;
   openOrCreateWikiLink: (targetText: string) => Promise<NoteDocument>;
-  linkMentionInNote: (sourceNoteId: string, matchedText: string, targetTitle: string) => Promise<void>;
+  linkMentionInNote: (
+    sourceNoteId: string,
+    matchedText: string,
+    targetTitle: string
+  ) => Promise<void>;
   applyTemplateToNewNote: (templateId: string, customTitle?: string) => Promise<NoteDocument>;
   setQuickOpenVisible: (visible: boolean) => void;
 }
 
+async function ensureSyncedNoteSession(params: {
+  vaultId: string;
+  epoch: number;
+  note: NoteDocument;
+  getCurrentVaultId: () => string | null;
+}): Promise<YjsNoteSession | null> {
+  const existing = syncManager.getSession(params.vaultId, params.note.id);
+  if (existing && !existing.isDisposed) return existing;
+
+  const persisted = await vaultAdapter.loadYjsState(params.note.id, params.vaultId);
+  if (
+    params.epoch !== vaultSwitchEpoch ||
+    params.getCurrentVaultId() !== params.vaultId
+  ) {
+    return null;
+  }
+
+  return syncManager.getOrCreateSession({
+    vaultId: params.vaultId,
+    noteId: params.note.id,
+    persistedState: persisted ? new Uint8Array(persisted.stateBlob) : null,
+    pendingDiskContent: params.note.content,
+    lastExportedHash: persisted?.lastExportedHash ?? params.note.contentHash,
+    onPersist: (stateBlob, lastHash) => {
+      if (
+        params.epoch !== vaultSwitchEpoch ||
+        params.getCurrentVaultId() !== params.vaultId
+      ) {
+        return;
+      }
+      void vaultAdapter
+        .saveYjsState({
+          vaultId: params.vaultId,
+          noteId: params.note.id,
+          stateBlob: Array.from(stateBlob),
+          lastExportedHash: lastHash,
+        })
+        .catch(() => {
+          // ignore persistence errors after vault switch
+        });
+    },
+  });
+}
+
 export const useNoteStore = create<NoteState>((set, get) => ({
+  vaultId: null,
   vaultPath: '~/Documents/LinkNote-Demo',
   vaultReady: false,
   notes: [],
@@ -77,44 +130,65 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   quickOpenVisible: false,
 
   initVault: async (rootPath?: string) => {
+    // Critical 04 Fix: Tear down all active WebSockets/Yjs sessions and invalidate
+    // in-flight async operations BEFORE switching to the new Vault.
+    const myEpoch = ++vaultSwitchEpoch;
+    syncManager.switchVault(null);
+    useFolderSyncStore.getState().setSyncStatus('offline');
+
     if (vaultAdapter.isTauri()) {
       const targetPath = rootPath ?? getSavedVaultPath();
       if (!targetPath) {
+        if (myEpoch !== vaultSwitchEpoch) return;
         set({
+          vaultId: null,
           vaultPath: 'Vault 폴더를 선택하세요',
           vaultReady: false,
           notes: [],
           metadataRecords: [],
           folders: [],
+          selectedFolder: null,
           activeNoteId: null,
+          backlinks: [],
         });
         return;
       }
       try {
         const { info, notes } = await vaultAdapter.openVault(targetPath);
+        if (myEpoch !== vaultSwitchEpoch) return;
         const [metadataRecords, folders] = await Promise.all([
           vaultAdapter.listNoteMetadata(null, notes),
           vaultAdapter.listFolders(notes),
         ]);
+        if (myEpoch !== vaultSwitchEpoch) return;
+
+        syncManager.switchVault(info.vaultId);
         const first = notes[0] ?? null;
         set({
+          vaultId: info.vaultId,
           vaultPath: info.rootPath,
           vaultReady: true,
           notes,
           metadataRecords,
           folders,
+          selectedFolder: null,
           activeNoteId: first?.id ?? null,
           backlinks: first ? computeBacklinks(first, notes) : [],
           conflictMessage: null,
         });
+        if (first) get().selectNote(first.id);
       } catch {
+        if (myEpoch !== vaultSwitchEpoch) return;
         set({
+          vaultId: null,
           vaultPath: 'Vault 폴더를 선택하세요',
           vaultReady: false,
           notes: [],
           metadataRecords: [],
           folders: [],
+          selectedFolder: null,
           activeNoteId: null,
+          backlinks: [],
         });
       }
       return;
@@ -123,31 +197,41 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const { info, notes } = await vaultAdapter.openVault(
       rootPath ?? '~/Documents/LinkNote-Demo'
     );
+    if (myEpoch !== vaultSwitchEpoch) return;
     const [metadataRecords, folders] = await Promise.all([
       vaultAdapter.listNoteMetadata(null, notes),
       vaultAdapter.listFolders(notes),
     ]);
+    if (myEpoch !== vaultSwitchEpoch) return;
+
+    syncManager.switchVault(info.vaultId);
     const first = notes[0] ?? null;
-    const backlinks = first ? computeBacklinks(first, notes) : [];
     set({
+      vaultId: info.vaultId,
       vaultPath: info.rootPath,
       vaultReady: true,
       notes,
       metadataRecords,
       folders,
+      selectedFolder: null,
       activeNoteId: first?.id ?? null,
-      backlinks,
+      backlinks: first ? computeBacklinks(first, notes) : [],
+      conflictMessage: null,
     });
+    if (first) get().selectNote(first.id);
   },
 
   refreshIndexState: async () => {
-    const { vaultPath, vaultReady, activeNoteId } = get();
-    if (!vaultReady) return;
-    const { notes } = await vaultAdapter.openVault(vaultPath);
+    const { vaultId, vaultPath, vaultReady, activeNoteId } = get();
+    if (!vaultReady || !vaultId) return;
+    const myEpoch = vaultSwitchEpoch;
+    const { info, notes } = await vaultAdapter.openVault(vaultPath);
+    if (myEpoch !== vaultSwitchEpoch || info.vaultId !== vaultId) return;
     const [metadataRecords, folders] = await Promise.all([
       vaultAdapter.listNoteMetadata(null, notes),
       vaultAdapter.listFolders(notes),
     ]);
+    if (myEpoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return;
     const active = notes.find((n) => n.id === activeNoteId) ?? notes[0] ?? null;
     set({
       notes,
@@ -169,7 +253,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   clearConflict: () => set({ conflictMessage: null }),
 
   selectNote: (noteId: string) => {
-    const { notes } = get();
+    const { notes, vaultId } = get();
     const target = notes.find((n) => n.id === noteId);
     if (!target) return;
     set({
@@ -178,35 +262,139 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       conflictMessage: null,
     });
 
-    // If the note belongs to a synced folder and credentials are set, attach real-time Yjs WS
+    if (!vaultId) return;
+    const boundVaultId = vaultId;
+    const boundEpoch = vaultSwitchEpoch;
     const folderPath = deriveFolderPath(target.filePath);
     const syncStore = useFolderSyncStore.getState();
     const cfg = syncStore.getFolderConfig(folderPath);
-    if (cfg.syncMode !== 'local_only') {
-      const session = syncManager.getOrCreateSession(target.id, target.content);
-      session.lastExportedHash = session.lastExportedHash ?? target.contentHash;
+    if (cfg.syncMode === 'local_only') return;
+
+    void (async () => {
+      const session = await ensureSyncedNoteSession({
+        vaultId: boundVaultId,
+        epoch: boundEpoch,
+        note: target,
+        getCurrentVaultId: () => get().vaultId,
+      });
+      if (!session || session.isDisposed) return;
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+
       if (syncStore.authToken && cfg.spaceId) {
         session.connectWebSocket({
           serverUrl: syncStore.serverUrl,
           spaceId: cfg.spaceId,
           folderId: cfg.folderId ?? (folderPath || 'root'),
           token: syncStore.authToken,
-          onStatusChange: (status) => syncStore.setSyncStatus(status),
-          onRemoteChange: (remoteContent) => {
-            if (!remoteContent || remoteContent === target.content) return;
-            void vaultAdapter
-              .saveNote(target.filePath, target.title, remoteContent, target.id)
-              .then((saved) => {
-                session.lastExportedHash = saved.contentHash;
-                set((state) => ({
-                  notes: state.notes.map((n) => (n.id === saved.id ? saved : n)),
+          onStatusChange: (status) => {
+            if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+            syncStore.setSyncStatus(status);
+          },
+          onRemoteChange: (remoteContent, remoteMeta, divergedLocal) => {
+            if (
+              session.isDisposed ||
+              boundEpoch !== vaultSwitchEpoch ||
+              get().vaultId !== boundVaultId
+            ) {
+              return;
+            }
+            const latest = get().notes.find((n) => n.id === target.id);
+            if (!latest) return;
+
+            void (async () => {
+              try {
+                // Save diverged pre-join local draft as conflict copy if server already had content
+                if (divergedLocal && divergedLocal !== remoteContent) {
+                  const conflictDoc = await vaultAdapter.createNote({
+                    vaultId: boundVaultId,
+                    folderPath: deriveFolderPath(latest.filePath) || null,
+                    title: `${latest.title} (충돌 사본)`,
+                    content: divergedLocal,
+                  });
+                  syncStore.addConflict({
+                    noteId: latest.id,
+                    filePath: latest.filePath,
+                    conflictFilePath: conflictDoc.filePath,
+                    diskContent: divergedLocal,
+                    detectedAt: Date.now(),
+                  });
+                }
+
+                // Check if disk changed externally since last export before writing remote update
+                const extConflict = detectExternalDiskConflict({
+                  filePath: latest.filePath,
+                  diskHash: latest.contentHash,
+                  lastExportedHash: session.lastExportedHash,
+                  diskContent: latest.content,
+                });
+                if (extConflict && latest.content !== remoteContent) {
+                  const conflictDoc = await vaultAdapter.createNote({
+                    vaultId: boundVaultId,
+                    folderPath: deriveFolderPath(latest.filePath) || null,
+                    title: `${latest.title} (충돌 사본)`,
+                    content: extConflict.diskContent,
+                  });
+                  syncStore.addConflict({
+                    noteId: latest.id,
+                    filePath: latest.filePath,
+                    conflictFilePath: conflictDoc.filePath,
+                    diskContent: extConflict.diskContent,
+                    detectedAt: Date.now(),
+                  });
+                }
+
+                if (
+                  boundEpoch !== vaultSwitchEpoch ||
+                  get().vaultId !== boundVaultId
+                ) {
+                  return;
+                }
+
+                if (remoteContent === latest.content && !remoteMeta.title) return;
+                const saved = await vaultAdapter.saveNote(
+                  latest.filePath,
+                  remoteMeta.title ?? undefined,
+                  remoteContent,
+                  latest.id,
+                  latest.contentHash,
+                  boundVaultId
+                );
+                if (
+                  boundEpoch !== vaultSwitchEpoch ||
+                  get().vaultId !== boundVaultId
+                ) {
+                  return;
+                }
+                session.setLastExportedHash(saved.contentHash);
+                const updatedNotes = get().notes.map((n) =>
+                  n.id === saved.id ? saved : n
+                );
+                const metadataRecords = await vaultAdapter.listNoteMetadata(
+                  null,
+                  updatedNotes
+                );
+                if (
+                  boundEpoch !== vaultSwitchEpoch ||
+                  get().vaultId !== boundVaultId
+                ) {
+                  return;
+                }
+                set({
+                  notes: updatedNotes,
+                  metadataRecords,
                   lastSavedAt: saved.updatedAt,
-                }));
-              });
+                });
+              } catch (err) {
+                if (err instanceof VaultMismatchError) return;
+                if (err instanceof SaveConflictError) {
+                  set({ conflictMessage: err.message });
+                }
+              }
+            })();
           },
         });
       }
-    }
+    })();
   },
 
   createNote: async (
@@ -214,18 +402,47 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     initialContent?: string,
     folderPath?: string | null
   ) => {
+    const boundVaultId = get().vaultId;
+    const boundEpoch = vaultSwitchEpoch;
     const cleanTitle = title.trim() || '제목 없는 노트';
-    const content = initialContent ?? `# ${cleanTitle}\n\n`;
-    const safeName = `${cleanTitle.replace(/[\\/:*?"<>|]/g, '-')}.md`;
     const folder = folderPath ?? get().selectedFolder;
-    const filePath = folder ? `${folder}/${safeName}` : safeName;
-    const saved = await vaultAdapter.saveNote(filePath, cleanTitle, content);
+
+    // Critical 01 Fix: Use dedicated atomic create_note command (never saveNote!)
+    const saved = await vaultAdapter.createNote({
+      vaultId: boundVaultId,
+      folderPath: folder,
+      title: cleanTitle,
+      content: initialContent ?? null,
+    });
+
+    if (boundVaultId && boundEpoch === vaultSwitchEpoch && get().vaultId === boundVaultId) {
+      const noteFolder = deriveFolderPath(saved.filePath);
+      if (useFolderSyncStore.getState().isFolderSynced(noteFolder)) {
+        const session = await ensureSyncedNoteSession({
+          vaultId: boundVaultId,
+          epoch: boundEpoch,
+          note: saved,
+          getCurrentVaultId: () => get().vaultId,
+        });
+        if (session && !session.isDisposed) {
+          session.bootstrapBrandNewNote(saved.content);
+          session.setLastExportedHash(saved.contentHash);
+        }
+      }
+    }
+
+    if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) {
+      return saved;
+    }
 
     const nextNotes = [saved, ...get().notes];
     const [metadataRecords, folders] = await Promise.all([
       vaultAdapter.listNoteMetadata(null, nextNotes),
       vaultAdapter.listFolders(nextNotes),
     ]);
+    if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) {
+      return saved;
+    }
 
     set({
       notes: nextNotes,
@@ -241,11 +458,12 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   },
 
   updateActiveContent: async (content: string, title?: string) => {
-    const { notes, activeNoteId } = get();
+    const { notes, activeNoteId, vaultId } = get();
     const current = notes.find((n) => n.id === activeNoteId);
-    if (!current) return;
+    if (!current || !vaultId) return;
 
-    const nextTitle = title ?? current.title;
+    const boundVaultId = vaultId;
+    const boundEpoch = vaultSwitchEpoch;
     const folderPath = deriveFolderPath(current.filePath);
     const syncStore = useFolderSyncStore.getState();
     const isSynced = syncStore.isFolderSynced(folderPath);
@@ -253,9 +471,20 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     set({ isSaving: true });
     try {
       let contentToWrite = content;
+      let session: YjsNoteSession | null = null;
+
       if (isSynced) {
-        // Invariant #1 (SSOT): mutate Y.Doc first, check external disk divergence
-        const session = syncManager.getOrCreateSession(current.id, current.content);
+        session = await ensureSyncedNoteSession({
+          vaultId: boundVaultId,
+          epoch: boundEpoch,
+          note: current,
+          getCurrentVaultId: () => get().vaultId,
+        });
+        if (!session || session.isDisposed) {
+          set({ isSaving: false });
+          return;
+        }
+
         const conflict = detectExternalDiskConflict({
           filePath: current.filePath,
           diskHash: current.contentHash,
@@ -263,15 +492,16 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           diskContent: current.content,
         });
         if (conflict) {
-          await vaultAdapter.saveNote(
-            conflict.conflictFilePath,
-            `${current.title} (충돌 사본)`,
-            conflict.diskContent
-          );
+          const conflictDoc = await vaultAdapter.createNote({
+            vaultId: boundVaultId,
+            folderPath: folderPath || null,
+            title: `${current.title} (충돌 사본)`,
+            content: conflict.diskContent,
+          });
           syncStore.addConflict({
             noteId: current.id,
             filePath: current.filePath,
-            conflictFilePath: conflict.conflictFilePath,
+            conflictFilePath: conflictDoc.filePath,
             diskContent: conflict.diskContent,
             detectedAt: Date.now(),
           });
@@ -281,20 +511,28 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         contentToWrite = session.getContent();
       }
 
+      // Critical 02 & 04 Fix: Only send explicit title when changed; always pass
+      // expectedHash and boundVaultId so existing frontmatter is preserved & vault is verified.
       const saved = await vaultAdapter.saveNote(
         current.filePath,
-        nextTitle,
+        title,
         contentToWrite,
         current.id,
-        current.contentHash
+        current.contentHash,
+        boundVaultId
       );
-      if (isSynced) {
-        const session = syncManager.getOrCreateSession(current.id);
-        session.lastExportedHash = saved.contentHash;
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) {
+        return;
+      }
+      if (session && !session.isDisposed) {
+        session.setLastExportedHash(saved.contentHash);
       }
 
       const updatedNotes = get().notes.map((n) => (n.id === saved.id ? saved : n));
       const metadataRecords = await vaultAdapter.listNoteMetadata(null, updatedNotes);
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) {
+        return;
+      }
 
       set({
         notes: updatedNotes,
@@ -305,6 +543,10 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         backlinks: computeBacklinks(saved, updatedNotes),
       });
     } catch (err) {
+      if (err instanceof VaultMismatchError) {
+        set({ isSaving: false });
+        return;
+      }
       if (err instanceof SaveConflictError) {
         set({
           isSaving: false,
@@ -318,50 +560,47 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   },
 
   updateMetadata: async (noteId, patch) => {
-    const { notes } = get();
+    const { notes, vaultId } = get();
     const target = notes.find((n) => n.id === noteId);
-    if (!target) return;
+    if (!target || !vaultId) return;
 
+    const boundVaultId = vaultId;
+    const boundEpoch = vaultSwitchEpoch;
     const folderPath = deriveFolderPath(target.filePath);
     const syncStore = useFolderSyncStore.getState();
     const isSynced = syncStore.isFolderSynced(folderPath);
-    if (isSynced) {
-      const session = syncManager.getOrCreateSession(target.id, target.content);
-      session.applyLocalMetadata(patch);
-    }
 
     try {
+      let session: YjsNoteSession | null = null;
+      if (isSynced) {
+        session = await ensureSyncedNoteSession({
+          vaultId: boundVaultId,
+          epoch: boundEpoch,
+          note: target,
+          getCurrentVaultId: () => get().vaultId,
+        });
+        session?.applyLocalMetadata(patch);
+      }
+
       const updatedRecord = await vaultAdapter.updateNoteMetadata({
+        vaultId: boundVaultId,
         filePath: target.filePath,
         ...patch,
         expectedHash: target.contentHash,
       });
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) {
+        return;
+      }
 
-      const nextContent = applyFrontmatterProps(target.content, {
-        title: patch.title,
-        status: patch.status,
-        dueDate: patch.dueDate,
-        assignee: patch.assignee,
-        tags: patch.tags,
-      });
-
-      const updatedNotes = get().notes.map((n) =>
-        n.id === noteId
-          ? {
-              ...n,
-              title: updatedRecord.title,
-              content: nextContent,
-              updatedAt: updatedRecord.updatedAt,
-            }
-          : n
-      );
-      const metadataRecords = await vaultAdapter.listNoteMetadata(null, updatedNotes);
-      set({
-        notes: updatedNotes,
-        metadataRecords,
-        lastSavedAt: updatedRecord.updatedAt,
-      });
+      // Reload fresh hash after metadata write so subsequent body saves have the exact contentHash!
+      await get().refreshIndexState();
+      const refreshed = get().notes.find((n) => n.id === noteId);
+      if (session && refreshed && !session.isDisposed) {
+        session.setLastExportedHash(refreshed.contentHash);
+      }
+      set({ lastSavedAt: updatedRecord.updatedAt });
     } catch (err) {
+      if (err instanceof VaultMismatchError) return;
       set({
         conflictMessage: err instanceof Error ? err.message : '메타데이터 저장 실패',
       });
@@ -369,11 +608,11 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   },
 
   renameActiveNote: async (newTitle: string) => {
-    const { notes, activeNoteId } = get();
+    const { notes, activeNoteId, vaultId } = get();
     const current = notes.find((n) => n.id === activeNoteId);
-    if (!current) return 0;
+    if (!current || !vaultId) return 0;
 
-    const result = await vaultAdapter.renameNote(current.filePath, newTitle);
+    const result = await vaultAdapter.renameNote(current.filePath, newTitle, vaultId);
     await get().refreshIndexState();
     set({
       activeNoteId: result.note.id,
@@ -398,9 +637,9 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   },
 
   linkMentionInNote: async (sourceNoteId: string, matchedText: string, targetTitle: string) => {
-    const { notes, activeNoteId } = get();
+    const { notes, activeNoteId, vaultId } = get();
     const source = notes.find((n) => n.id === sourceNoteId);
-    if (!source) return;
+    if (!source || !vaultId) return;
 
     const idx = source.content.normalize('NFC').indexOf(matchedText.normalize('NFC'));
     if (idx === -1) return;
@@ -412,10 +651,11 @@ export const useNoteStore = create<NoteState>((set, get) => ({
 
     const saved = await vaultAdapter.saveNote(
       source.filePath,
-      source.title,
+      undefined,
       updatedContent,
       source.id,
-      source.contentHash
+      source.contentHash,
+      vaultId
     );
 
     const updatedNotes = get().notes.map((n) => (n.id === saved.id ? saved : n));
@@ -433,7 +673,9 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   applyTemplateToNewNote: async (templateId: string, customTitle?: string) => {
     const { templates, createNote } = get();
     const template = templates.find((t) => t.id === templateId) ?? templates[0];
-    const title = customTitle?.trim() || `${template.name} (${new Date().toISOString().slice(0, 10)})`;
+    const title =
+      customTitle?.trim() ||
+      `${template.name} (${new Date().toISOString().slice(0, 10)})`;
     const rendered = renderTemplate(template.content, {
       title,
       author: '선교회 멤버',

@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::ocr::{OcrError, OcrProvider};
 use crate::vault::attachments::SaveAttachmentPayload;
 use crate::vault::{
-    sha256_hex, SaveNotePayload, UpdateNoteMetadataPayload, VaultError, VaultState,
+    sha256_hex, CreateNotePayload, SaveNotePayload, SaveYjsStatePayload, UpdateNoteMetadataPayload,
+    VaultError, VaultState,
 };
 
 struct TempEnv {
@@ -51,7 +52,9 @@ fn save(
 ) -> crate::vault::SaveNoteResult {
     vault
         .save_note(SaveNotePayload {
+            vault_id: None,
             file_path: file_path.to_string(),
+            title: None,
             content: content.to_string(),
             expected_hash,
         })
@@ -226,7 +229,9 @@ fn atomic_save_detects_conflicts_and_leaves_no_temp_files() {
 
     let conflict = vault
         .save_note(SaveNotePayload {
+            vault_id: None,
             file_path: "conflict.md".into(),
+            title: None,
             content: "# My draft".into(),
             expected_hash: Some(created.note.content_hash.clone()),
         })
@@ -327,21 +332,27 @@ fn blocks_path_traversal_and_symlink_escape() {
     assert!(vault.read_note(&absolute).is_err());
     assert!(vault
         .save_note(SaveNotePayload {
+            vault_id: None,
             file_path: "../evil.md".into(),
+            title: None,
             content: "evil".into(),
             expected_hash: None,
         })
         .is_err());
     assert!(vault
         .save_note(SaveNotePayload {
+            vault_id: None,
             file_path: "sub/../../evil.md".into(),
+            title: None,
             content: "evil".into(),
             expected_hash: None,
         })
         .is_err());
     assert!(vault
         .save_note(SaveNotePayload {
+            vault_id: None,
             file_path: absolute.clone(),
+            title: None,
             content: "evil".into(),
             expected_hash: None,
         })
@@ -357,7 +368,9 @@ fn blocks_path_traversal_and_symlink_escape() {
         assert!(vault.read_note("link.md").is_err());
         assert!(vault
             .save_note(SaveNotePayload {
+                vault_id: None,
                 file_path: "link.md".into(),
+                title: None,
                 content: "pwn".into(),
                 expected_hash: None,
             })
@@ -368,7 +381,9 @@ fn blocks_path_traversal_and_symlink_escape() {
         assert!(vault.read_note("linkdir/outside.md").is_err());
         assert!(vault
             .save_note(SaveNotePayload {
+                vault_id: None,
                 file_path: "linkdir/new.md".into(),
+                title: None,
                 content: "pwn".into(),
                 expected_hash: None,
             })
@@ -471,6 +486,7 @@ fn trigram_korean_compound_search_and_metadata_caching() {
     // Updating metadata updates frontmatter + SQLite cache while preserving unknown fields & body.
     let updated = vault
         .update_note_metadata(UpdateNoteMetadataPayload {
+            vault_id: None,
             file_path: "사역/캠퍼스.md".into(),
             title: None,
             status: Some("완료".into()),
@@ -516,6 +532,7 @@ fn saves_attachments_inside_note_folder_and_indexes_background_ocr() {
     // Path traversal via note_file_path must be rejected.
     assert!(vault
         .save_attachment(SaveAttachmentPayload {
+            vault_id: None,
             note_file_path: "../evil.md".into(),
             file_name: "poster.png".into(),
             bytes: vec![1, 2, 3],
@@ -524,6 +541,7 @@ fn saves_attachments_inside_note_folder_and_indexes_background_ocr() {
 
     let saved = vault
         .save_attachment(SaveAttachmentPayload {
+            vault_id: None,
             note_file_path: "선교회/회의.md".into(),
             file_name: "../../poster.png".into(),
             bytes: b"fake-png-bytes".to_vec(),
@@ -581,4 +599,169 @@ fn rename_note_updates_backlinks_and_preserves_aliases() {
 
     let backlinks = vault.get_backlinks(&target.note.id).unwrap();
     assert_eq!(backlinks.len(), 3);
+}
+
+#[test]
+fn create_note_never_overwrites_existing_note_on_repeated_same_title() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    // Create first "새 노트" and write important body content
+    let first = vault
+        .create_note(CreateNotePayload {
+            vault_id: Some(vault.vault_id().to_string()),
+            folder_path: Some("Inbox".into()),
+            title: "새 노트".into(),
+            content: Some("# 새 노트\n\n절대 사라지면 안 되는 첫 번째 메모".into()),
+        })
+        .unwrap();
+    assert_eq!(first.meta.file_path, "Inbox/새 노트.md");
+    assert_eq!(first.meta.title, "새 노트");
+
+    // Pressing Cmd+N again in the same folder must NOT overwrite Inbox/새 노트.md
+    let second = vault
+        .create_note(CreateNotePayload {
+            vault_id: Some(vault.vault_id().to_string()),
+            folder_path: Some("Inbox".into()),
+            title: "새 노트".into(),
+            content: None,
+        })
+        .unwrap();
+    assert_eq!(second.meta.file_path, "Inbox/새 노트 2.md");
+    assert_eq!(second.meta.title, "새 노트 2");
+    assert_ne!(second.meta.id, first.meta.id);
+
+    let third = vault
+        .create_note(CreateNotePayload {
+            vault_id: Some(vault.vault_id().to_string()),
+            folder_path: Some("Inbox".into()),
+            title: "새 노트".into(),
+            content: None,
+        })
+        .unwrap();
+    assert_eq!(third.meta.file_path, "Inbox/새 노트 3.md");
+
+    // First note's body must remain completely intact!
+    let reread_first = vault.read_note("Inbox/새 노트.md").unwrap();
+    assert!(reread_first
+        .content
+        .contains("절대 사라지면 안 되는 첫 번째 메모"));
+}
+
+#[test]
+fn body_and_title_saves_preserve_all_existing_frontmatter_metadata() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let initial_raw = "---\nstatus: \"진행중\"\ndue_date: \"2026-12-31\"\nassignee: \"박간사\"\ntags: [\"선교\", \"중요\"]\ncustom_yaml: \"preserve-me\"\n---\n# 원래 제목\n\n초기 본문";
+    let created = save(&mut vault, "회의록/문서.md", initial_raw, None);
+
+    // Simulate read_note (strips frontmatter) followed by body+title save (Critical 02 scenario)
+    let read_doc = vault.read_note("회의록/문서.md").unwrap();
+    assert!(!read_doc.content.contains("custom_yaml"));
+
+    let saved = vault
+        .save_note(SaveNotePayload {
+            vault_id: Some(vault.vault_id().to_string()),
+            file_path: "회의록/문서.md".into(),
+            title: Some("수정된 제목".into()),
+            content: "# 수정된 제목\n\n본문만 수정했습니다.".into(),
+            expected_hash: Some(created.note.content_hash),
+        })
+        .unwrap();
+    assert!(!saved.conflict);
+    assert_eq!(saved.note.title, "수정된 제목");
+
+    // Even if a caller passes partial frontmatter (e.g. title only), existing keys survive
+    let saved2 = vault
+        .save_note(SaveNotePayload {
+            vault_id: Some(vault.vault_id().to_string()),
+            file_path: "회의록/문서.md".into(),
+            title: None,
+            content: "---\ntitle: \"최종 제목\"\n---\n# 최종 제목\n\n두 번째 본문 수정".into(),
+            expected_hash: Some(saved.note.content_hash),
+        })
+        .unwrap();
+    assert!(!saved2.conflict);
+
+    let on_disk = fs::read_to_string(env.vault_dir.join("회의록/문서.md")).unwrap();
+    assert!(on_disk.contains("status: \"진행중\""));
+    assert!(on_disk.contains("due_date: \"2026-12-31\""));
+    assert!(on_disk.contains("assignee: \"박간사\""));
+    assert!(on_disk.contains("tags: [\"선교\", \"중요\"]"));
+    assert!(on_disk.contains("custom_yaml: \"preserve-me\""));
+    assert!(on_disk.contains("두 번째 본문 수정"));
+
+    let meta_rows = vault.list_note_metadata(Some("회의록")).unwrap();
+    assert_eq!(meta_rows.len(), 1);
+    assert_eq!(meta_rows[0].status, "진행중");
+    assert_eq!(meta_rows[0].due_date.as_deref(), Some("2026-12-31"));
+    assert_eq!(meta_rows[0].assignee.as_deref(), Some("박간사"));
+    assert_eq!(meta_rows[0].tags, vec!["선교".to_string(), "중요".to_string()]);
+}
+
+#[test]
+fn rejects_stale_vault_id_writes_and_persists_yjs_binary_state() {
+    let env = TempEnv::new();
+    let vault_a_dir = env.base.join("vault_a");
+    let vault_b_dir = env.base.join("vault_b");
+    fs::create_dir_all(&vault_a_dir).unwrap();
+    fs::create_dir_all(&vault_b_dir).unwrap();
+
+    let mut vault_a = VaultState::open_with_data_dir(&vault_a_dir, &env.data_dir).unwrap();
+    let vault_a_id = vault_a.vault_id().to_string();
+    let doc_a = vault_a
+        .create_note(CreateNotePayload {
+            vault_id: Some(vault_a_id.clone()),
+            folder_path: None,
+            title: "공유노트".into(),
+            content: Some("# 공유노트\n\nVault A 본문".into()),
+        })
+        .unwrap();
+
+    // Persist Yjs binary snapshot in Vault A's sync.db
+    vault_a
+        .save_yjs_state(SaveYjsStatePayload {
+            vault_id: Some(vault_a_id.clone()),
+            note_id: doc_a.meta.id.clone(),
+            state_blob: vec![1, 2, 3, 4, 5],
+            last_exported_hash: Some(doc_a.meta.content_hash.clone()),
+        })
+        .unwrap();
+    drop(vault_a);
+
+    // Switch to Vault B: any stale write carrying Vault A's vault_id MUST be rejected!
+    let mut vault_b = VaultState::open_with_data_dir(&vault_b_dir, &env.data_dir).unwrap();
+    assert_ne!(vault_b.vault_id(), vault_a_id);
+
+    let stale_save = vault_b.save_note(SaveNotePayload {
+        vault_id: Some(vault_a_id.clone()),
+        file_path: "공유노트.md".into(),
+        title: Some("오염 시도".into()),
+        content: "Vault A의 늦은 원격 콜백".into(),
+        expected_hash: None,
+    });
+    assert!(matches!(stale_save, Err(VaultError::VaultMismatch { .. })));
+    assert!(!vault_b_dir.join("공유노트.md").exists());
+
+    let stale_create = vault_b.create_note(CreateNotePayload {
+        vault_id: Some(vault_a_id.clone()),
+        folder_path: None,
+        title: "오염 생성".into(),
+        content: None,
+    });
+    assert!(matches!(stale_create, Err(VaultError::VaultMismatch { .. })));
+    assert_eq!(vault_b.note_count().unwrap(), 0);
+
+    // Reopen Vault A and verify Yjs binary state survived independently
+    let vault_a_reopened = VaultState::open_with_data_dir(&vault_a_dir, &env.data_dir).unwrap();
+    let loaded_yjs = vault_a_reopened
+        .load_yjs_state(Some(&vault_a_id), &doc_a.meta.id)
+        .unwrap()
+        .expect("persisted Yjs state");
+    assert_eq!(loaded_yjs.state_blob, vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        loaded_yjs.last_exported_hash.as_deref(),
+        Some(doc_a.meta.content_hash.as_str())
+    );
 }
