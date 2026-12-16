@@ -396,4 +396,56 @@ describe("worker routing and permission enforcement", () => {
     );
     expect(wsRes.status).toBe(200);
   });
+
+  it("publishes read-only pages for writers and serves XSS-safe public HTML", async () => {
+    const { env, secret } = setupEnv();
+    const bobHeaders = await authHeader("bob", secret);
+    const aliceHeaders = await authHeader("alice", secret);
+
+    // Reader cannot publish
+    const readerAttempt = await handleRequest(
+      new Request("https://sync.test/spaces/space-a/publish", {
+        method: "POST",
+        headers: { ...bobHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          docId: "doc-1",
+          title: "금요 기도회",
+          markdown: "# 금요 기도회\n\n본문",
+        }),
+      }),
+      env,
+    );
+    expect(readerAttempt.status).toBe(403);
+
+    // Editor can publish with XSS payload in markdown/title
+    const publishRes = await handleRequest(
+      new Request("https://sync.test/spaces/space-a/publish", {
+        method: "POST",
+        headers: { ...aliceHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          docId: "doc-1",
+          slug: "prayer-2026",
+          title: "금요 기도회 <script>alert(1)</script>",
+          markdown: "# 안내\n\n<script>xss()</script> 기도제목",
+        }),
+      }),
+      env,
+    );
+    expect(publishRes.status).toBe(201);
+    const pubJson = (await publishRes.json()) as { slug: string; url: string };
+    expect(pubJson.url).toBe("/p/prayer-2026");
+
+    // Public viewer fetches without Bearer auth
+    const publicRes = await handleRequest(
+      new Request("https://sync.test/p/prayer-2026"),
+      env,
+    );
+    expect(publicRes.status).toBe(200);
+    expect(publicRes.headers.get("content-type")).toContain("text/html");
+    const html = await publicRes.text();
+    expect(html).toContain("금요 기도회");
+    expect(html).toContain("기도제목");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+  });
 });

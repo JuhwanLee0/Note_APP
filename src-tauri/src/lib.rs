@@ -1,3 +1,4 @@
+pub mod clipper;
 pub mod db;
 pub mod ocr;
 pub mod vault;
@@ -9,8 +10,8 @@ use tauri::{AppHandle, Emitter, State};
 use vault::attachments::{AttachmentRecord, SaveAttachmentPayload};
 use vault::watcher::VaultWatcher;
 use vault::{
-    BacklinkItem, NoteDocument, NoteMeta, NoteMetadataRecord, SaveNotePayload, SaveNoteResult,
-    SearchResult, UpdateNoteMetadataPayload, VaultInfo, VaultState,
+    BacklinkItem, NoteDocument, NoteMeta, NoteMetadataRecord, RenameNoteResult, SaveNotePayload,
+    SaveNoteResult, SearchResult, UpdateNoteMetadataPayload, VaultInfo, VaultState,
 };
 
 #[derive(Default)]
@@ -133,6 +134,20 @@ fn list_attachments(
     with_vault(&state, |vault| vault.list_attachments(folder_path.as_deref()))
 }
 
+#[tauri::command]
+fn rename_note(
+    old_file_path: String,
+    new_title: String,
+    state: State<'_, AppState>,
+) -> Result<RenameNoteResult, String> {
+    with_vault(&state, |vault| vault.rename_note(&old_file_path, &new_title))
+}
+
+#[tauri::command]
+fn fetch_url_html(url: String) -> Result<String, String> {
+    clipper::fetch_url_html(&url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -151,6 +166,8 @@ pub fn run() {
             update_note_metadata,
             save_attachment,
             list_attachments,
+            rename_note,
+            fetch_url_html,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

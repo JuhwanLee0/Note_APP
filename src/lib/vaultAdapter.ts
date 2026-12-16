@@ -6,11 +6,16 @@ import {
   parseFrontmatterProps,
   type NoteMetadataRecord,
 } from '../features/database/frontmatterProps';
-import { computeBacklinks, type BacklinkWithContext } from '../features/links/wikiLinkParser';
+import {
+  computeBacklinks,
+  rewriteWikiLinks,
+  type BacklinkWithContext,
+} from '../features/links/wikiLinkParser';
 import type {
   AttachmentRecord,
   NoteDocument,
   NoteMeta,
+  RenameNoteResult,
   SearchResult,
   UpdateNoteMetadataPayload,
   VaultInfo,
@@ -465,6 +470,73 @@ export const vaultAdapter = {
     } catch {
       return [];
     }
+  },
+
+  async renameNote(oldFilePath: string, newTitle: string): Promise<RenameNoteResult> {
+    if (isTauriEnv()) {
+      return ipc.renameNote(oldFilePath, newTitle);
+    }
+
+    const notes = loadDemoNotes();
+    const targetIdx = notes.findIndex((n) => n.filePath === oldFilePath);
+    if (targetIdx < 0) throw new Error(`Note not found: ${oldFilePath}`);
+
+    const oldNote = notes[targetIdx];
+    const cleanTitle = newTitle.trim();
+    if (!cleanTitle) throw new Error('제목이 비어 있습니다');
+
+    const folderPath = deriveFolderPath(oldFilePath);
+    const safeStem = cleanTitle.replace(/[\\/:*?"<>|]/g, '-');
+    const newFilePath = folderPath ? `${folderPath}/${safeStem}.md` : `${safeStem}.md`;
+    const oldNoExt = oldFilePath.replace(/\.md$/i, '');
+    const newNoExt = newFilePath.replace(/\.md$/i, '');
+
+    if (newFilePath !== oldFilePath && notes.some((n) => n.filePath === newFilePath)) {
+      throw new Error(`이미 존재하는 파일입니다: ${newFilePath}`);
+    }
+
+    const updatedTarget: NoteDocument = {
+      ...oldNote,
+      filePath: newFilePath,
+      title: cleanTitle,
+      content: applyFrontmatterProps(oldNote.content, { title: cleanTitle }),
+      updatedAt: Date.now(),
+    };
+    updatedTarget.contentHash = simpleHash(updatedTarget.content);
+    notes[targetIdx] = updatedTarget;
+
+    let updatedBacklinkCount = 0;
+    for (let i = 0; i < notes.length; i += 1) {
+      if (i === targetIdx) continue;
+      const res = rewriteWikiLinks(
+        notes[i].content,
+        oldNote.title,
+        cleanTitle,
+        oldNoExt,
+        newNoExt
+      );
+      if (res.replacements > 0) {
+        updatedBacklinkCount += res.replacements;
+        notes[i] = {
+          ...notes[i],
+          content: res.content,
+          contentHash: simpleHash(res.content),
+          updatedAt: Date.now(),
+        };
+      }
+    }
+
+    saveDemoNotes(notes);
+    return { note: this.toMeta(updatedTarget), updatedBacklinkCount };
+  },
+
+  async fetchUrlHtml(url: string): Promise<string> {
+    if (isTauriEnv()) {
+      return ipc.fetchUrlHtml(url);
+    }
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
   },
 
   toMeta(doc: NoteDocument): NoteMeta {

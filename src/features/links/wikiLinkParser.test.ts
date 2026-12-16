@@ -4,6 +4,7 @@ import {
   extractWikiLinks,
   findUnlinkedMentions,
   resolveNoteByTarget,
+  rewriteWikiLinks,
 } from './wikiLinkParser';
 import type { NoteDocument } from '../../types';
 
@@ -88,5 +89,14 @@ describe('wikiLinkParser', () => {
     expect(mentions).toHaveLength(1);
     expect(mentions[0].sourceNoteId).toBe('n1');
     expect(mentions[0].matchedText).toBe('기도제목');
+  });
+
+  it('rewrites wiki links and preserves aliases on note rename', () => {
+    const md = '참고 [[구 회의록]] 그리고 [[구 회의록|요약본]] 그리고 [[다른 노트]]';
+    const res = rewriteWikiLinks(md, '구 회의록', '새 회의록');
+    expect(res.replacements).toBe(2);
+    expect(res.content).toBe(
+      '참고 [[새 회의록]] 그리고 [[새 회의록|요약본]] 그리고 [[다른 노트]]'
+    );
   });
 });

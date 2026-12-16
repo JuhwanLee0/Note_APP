@@ -5,6 +5,7 @@ import type {
   NoteDocument,
   NoteMeta,
   NoteMetadataRecord,
+  RenameNoteResult,
   SaveAttachmentPayload,
   SaveNotePayload,
   SaveNoteResult,
@@ -48,4 +49,10 @@ export const ipc = {
     invoke<AttachmentRecord[]>('list_attachments', {
       folderPath: folderPath ?? null,
     }),
+
+  renameNote: (oldFilePath: string, newTitle: string) =>
+    invoke<RenameNoteResult>('rename_note', { oldFilePath, newTitle }),
+
+  fetchUrlHtml: (url: string) =>
+    invoke<string>('fetch_url_html', { url }),
 };

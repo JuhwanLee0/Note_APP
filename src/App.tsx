@@ -9,14 +9,18 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Globe,
   Kanban,
   Lock,
   Network,
+  Pencil,
   Search,
   Settings2,
+  Share2,
   Sparkles,
   Table2,
   Users,
+  Zap,
 } from 'lucide-react';
 import { CalendarView } from './components/Database/CalendarView';
 import { KanbanView } from './components/Database/KanbanView';
@@ -24,7 +28,10 @@ import { TableView } from './components/Database/TableView';
 import { NoteEditor } from './components/Editor/NoteEditor';
 import { GraphView } from './components/Graph/GraphView';
 import { FolderSyncModal } from './components/Modals/FolderSyncModal';
+import { QuickCaptureModal } from './components/Modals/QuickCaptureModal';
 import { QuickOpenModal } from './components/Modals/QuickOpenModal';
+import { SharePublishModal } from './components/Modals/SharePublishModal';
+import { WebClipperModal } from './components/Modals/WebClipperModal';
 import { BacklinksPanel } from './components/Sidebar/BacklinksPanel';
 import { deriveFolderPath } from './features/database/frontmatterProps';
 import { useFolderSyncStore } from './features/sync/folderSyncStore';
@@ -57,6 +64,7 @@ export default function App() {
     createNote,
     updateActiveContent,
     updateMetadata,
+    renameActiveNote,
     openOrCreateWikiLink,
     linkMentionInNote,
     applyTemplateToNewNote,
@@ -65,6 +73,10 @@ export default function App() {
 
   const [showTemplates, setShowTemplates] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('editor');
+  const [webClipperOpen, setWebClipperOpen] = useState(false);
+  const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [renameFeedback, setRenameFeedback] = useState<string | null>(null);
   const {
     folders: syncFolders,
     syncStatus,
@@ -95,6 +107,9 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setQuickOpenVisible(true);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setQuickCaptureOpen(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         setViewMode('editor');
@@ -129,6 +144,22 @@ export default function App() {
             LinkNote
           </span>
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setQuickCaptureOpen(true)}
+              className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-amber-300"
+              title="빠른 메모 (Cmd+Shift+N)"
+            >
+              <Zap className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setWebClipperOpen(true)}
+              className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-sky-300"
+              title="웹 클리퍼"
+            >
+              <Globe className="h-4 w-4" />
+            </button>
             <button
               type="button"
               onClick={() => setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'))}
@@ -328,7 +359,18 @@ export default function App() {
             ))}
           </div>
 
-          <div className="flex items-center gap-3 text-zinc-500">
+          <div className="flex items-center gap-2 text-zinc-500">
+            {activeNote && (
+              <button
+                type="button"
+                onClick={() => setShareOpen(true)}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-emerald-300 hover:border-emerald-500/40"
+                title="읽기 전용 웹 페이지 발행"
+              >
+                <Share2 className="h-3 w-3" />
+                <span>웹 공유</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => openSyncModal(selectedFolder ?? (folders[0] ?? ''))}
@@ -419,8 +461,28 @@ export default function App() {
         ) : activeNote ? (
           <div className="flex-1 overflow-y-auto">
             <div className="mx-auto flex w-full max-w-3xl flex-col px-10 py-7">
-              <div className="mb-2 truncate text-xs text-zinc-500">
-                {activeNote.filePath}
+              <div className="mb-2 flex items-center justify-between gap-2 text-xs text-zinc-500">
+                <span className="truncate">{activeNote.filePath}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {renameFeedback && (
+                    <span className="text-[11px] text-indigo-300">{renameFeedback}</span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = window.prompt('새 노트 제목 (백링크가 자동 갱신됩니다)', activeNote.title);
+                      if (!next || next.trim() === activeNote.title) return;
+                      const updatedCount = await renameActiveNote(next.trim());
+                      setRenameFeedback(`이름 변경됨 · 백링크 ${updatedCount}건 자동 갱신`);
+                      window.setTimeout(() => setRenameFeedback(null), 3500);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-indigo-500/40 hover:text-indigo-200"
+                    title="파일명 변경 및 모든 [[위키링크]] 자동 갱신"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>이름 변경</span>
+                  </button>
+                </div>
               </div>
 
               <input
@@ -501,6 +563,32 @@ export default function App() {
         folderPath={activeSyncFolderModal}
         notes={notes}
         onClose={() => openSyncModal(null)}
+      />
+
+      <WebClipperModal
+        open={webClipperOpen}
+        onClose={() => setWebClipperOpen(false)}
+        onSaveClip={async (title, markdown) => {
+          setViewMode('editor');
+          await createNote(title, markdown, 'Inbox');
+        }}
+      />
+
+      <QuickCaptureModal
+        open={quickCaptureOpen}
+        onClose={() => setQuickCaptureOpen(false)}
+        onCapture={async (title, body, tags) => {
+          const tagsYaml = tags.length > 0 ? `tags: [${tags.map((t) => `"${t}"`).join(', ')}]\n` : '';
+          const md = `---\nstatus: "대기"\n${tagsYaml}---\n# ${title}\n\n${body}\n`;
+          setViewMode('editor');
+          await createNote(title, md, 'Inbox');
+        }}
+      />
+
+      <SharePublishModal
+        open={shareOpen}
+        note={activeNote}
+        onClose={() => setShareOpen(false)}
       />
     </div>
   );

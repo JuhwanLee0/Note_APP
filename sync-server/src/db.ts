@@ -82,3 +82,45 @@ export async function registerDocument(
     .bind(spaceId, folderId, docId, now, now)
     .run();
 }
+
+export interface PublishedPageRow {
+  slug: string;
+  space_id: string;
+  doc_id: string;
+  title: string;
+  markdown: string;
+  published_by: string;
+  published_at: number;
+}
+
+export async function upsertPublishedPage(
+  db: D1Database,
+  page: PublishedPageRow,
+): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO published_pages (slug, space_id, doc_id, title, markdown, published_by, published_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(slug) DO UPDATE SET title = excluded.title, markdown = excluded.markdown, published_by = excluded.published_by, published_at = excluded.published_at",
+    )
+    .bind(
+      page.slug,
+      page.space_id,
+      page.doc_id,
+      page.title,
+      page.markdown,
+      page.published_by,
+      page.published_at,
+    )
+    .run();
+}
+
+export async function getPublishedPage(
+  db: D1Database,
+  slug: string,
+): Promise<PublishedPageRow | null> {
+  return db
+    .prepare(
+      "SELECT slug, space_id, doc_id, title, markdown, published_by, published_at FROM published_pages WHERE slug = ?",
+    )
+    .bind(slug)
+    .first<PublishedPageRow>();
+}

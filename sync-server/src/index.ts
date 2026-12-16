@@ -8,9 +8,11 @@ import { extractBearerToken, verifyToken } from "./auth";
 import {
   createFolder,
   folderBelongsToSpace,
+  getPublishedPage,
   getSpaceRole,
   listFolders,
   registerDocument,
+  upsertPublishedPage,
 } from "./db";
 import { canRead, canWrite, type Role } from "./permissions";
 import { YjsRoom } from "./yjsRoom";
@@ -66,6 +68,10 @@ export async function handleRequest(
     return json({ ok: true });
   }
 
+  if (segments.length === 2 && segments[0] === "p" && request.method === "GET") {
+    return handlePublicPage(env, segments[1]);
+  }
+
   const isWsUpgrade =
     request.headers.get("Upgrade")?.toLowerCase() === "websocket";
   const token =
@@ -92,6 +98,10 @@ export async function handleRequest(
 
   if (rest.length === 1 && rest[0] === "folders") {
     return handleFolders(request, env, spaceId, role);
+  }
+
+  if (rest.length === 1 && rest[0] === "publish") {
+    return handlePublish(request, env, spaceId, role, auth.sub);
   }
 
   if (rest[0] === "attachments") {
@@ -309,3 +319,135 @@ export default {
     return handleRequest(request, env);
   },
 };
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderMarkdownAsHtml(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const out: string[] = [];
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line.trim()) continue;
+    if (line.startsWith("### ")) {
+      out.push(`<h3>${escapeHtml(line.slice(4))}</h3>`);
+    } else if (line.startsWith("## ")) {
+      out.push(`<h2>${escapeHtml(line.slice(3))}</h2>`);
+    } else if (line.startsWith("# ")) {
+      out.push(`<h1>${escapeHtml(line.slice(2))}</h1>`);
+    } else if (line.startsWith("> ")) {
+      out.push(`<blockquote>${escapeHtml(line.slice(2))}</blockquote>`);
+    } else if (line.startsWith("- [x] ") || line.startsWith("- [X] ")) {
+      out.push(`<p>&#9745; ${escapeHtml(line.slice(6))}</p>`);
+    } else if (line.startsWith("- [ ] ")) {
+      out.push(`<p>&#9744; ${escapeHtml(line.slice(6))}</p>`);
+    } else if (line.startsWith("- ")) {
+      out.push(`<p>&bull; ${escapeHtml(line.slice(2))}</p>`);
+    } else {
+      out.push(`<p>${escapeHtml(line)}</p>`);
+    }
+  }
+  return out.join("\n");
+}
+
+async function handlePublish(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  role: Role,
+  userId: string,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return json({ error: "method not allowed" }, 405);
+  }
+  if (!canWrite(role)) {
+    return json({ error: "read-only" }, 403);
+  }
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  if (typeof body !== "object" || body === null) {
+    return json({ error: "invalid json" }, 400);
+  }
+
+  const candidate = body as {
+    docId?: unknown;
+    title?: unknown;
+    markdown?: unknown;
+    slug?: unknown;
+  };
+  const docId = typeof candidate.docId === "string" ? candidate.docId.trim() : "";
+  const title = typeof candidate.title === "string" ? candidate.title.trim() : "";
+  const markdown = typeof candidate.markdown === "string" ? candidate.markdown : "";
+  if (!docId || !title) {
+    return json({ error: "docId and title are required" }, 400);
+  }
+
+  const rawSlug =
+    typeof candidate.slug === "string" && candidate.slug.trim().length > 0
+      ? candidate.slug.trim()
+      : `${spaceId}-${docId}`;
+  const slug = rawSlug.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 80);
+
+  const now = Date.now();
+  await upsertPublishedPage(env.DB, {
+    slug,
+    space_id: spaceId,
+    doc_id: docId,
+    title,
+    markdown,
+    published_by: userId,
+    published_at: now,
+  });
+
+  return json({ slug, url: `/p/${slug}`, publishedAt: now }, 201);
+}
+
+async function handlePublicPage(env: Env, rawSlug: string): Promise<Response> {
+  const slug = rawSlug.trim();
+  const page = slug ? await getPublishedPage(env.DB, slug) : null;
+  if (!page) {
+    return new Response("Not Found", { status: 404 });
+  }
+
+  const html = `<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(page.title)} · LinkNote</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #09090b; color: #e4e4e7; margin: 0; padding: 2.5rem 1.25rem; line-height: 1.7; }
+    main { max-width: 720px; margin: 0 auto; }
+    h1, h2, h3 { color: #fafafa; }
+    blockquote { border-left: 3px solid #6366f1; margin: 1rem 0; padding-left: 1rem; color: #a1a1aa; }
+    .meta { font-size: 0.8rem; color: #71717a; margin-bottom: 2rem; border-bottom: 1px solid #27272a; padding-bottom: 0.75rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="meta">LinkNote 읽기 전용 공유 페이지 · ${escapeHtml(page.title)}</div>
+    ${renderMarkdownAsHtml(page.markdown)}
+  </main>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "cache-control": "public, max-age=60",
+    },
+  });
+}

@@ -162,3 +162,42 @@ export function findUnlinkedMentions(
   return mentions;
 }
 
+/**
+ * Rewrites [[oldTitle]], [[oldPath]], and aliased [[oldTitle|alias]] links in Markdown
+ * when a note is renamed, preserving aliases and other links untouched.
+ */
+export function rewriteWikiLinks(
+  markdown: string,
+  oldTitle: string,
+  newTitle: string,
+  oldPathNoExt?: string,
+  newPathNoExt?: string
+): { content: string; replacements: number } {
+  const oldTitleKey = normalizeTitleKey(oldTitle);
+  const oldPathKey = oldPathNoExt ? normalizeTitleKey(oldPathNoExt) : null;
+  let replacements = 0;
+
+  const content = markdown.replace(WIKILINK_REGEX, (full, inner: string) => {
+    const trimmed = inner.trim();
+    if (!trimmed) return full;
+    const pipeIdx = trimmed.indexOf('|');
+    const target = (pipeIdx >= 0 ? trimmed.slice(0, pipeIdx) : trimmed).trim();
+    const alias = pipeIdx >= 0 ? trimmed.slice(pipeIdx + 1).trim() : null;
+    const targetKey = normalizeTitleKey(target);
+
+    let nextTarget: string | null = null;
+    if (targetKey === oldTitleKey) {
+      nextTarget = newTitle;
+    } else if (oldPathKey && targetKey === oldPathKey) {
+      nextTarget = newPathNoExt ?? newTitle;
+    }
+
+    if (!nextTarget) return full;
+    replacements += 1;
+    return alias ? `[[${nextTarget}|${alias}]]` : `[[${nextTarget}]]`;
+  });
+
+  return { content, replacements };
+}
+
+

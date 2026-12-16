@@ -25,6 +25,18 @@ export class FakeD1 {
       updated_at: number;
     }
   >();
+  publishedPages = new Map<
+    string,
+    {
+      slug: string;
+      space_id: string;
+      doc_id: string;
+      title: string;
+      markdown: string;
+      published_by: string;
+      published_at: number;
+    }
+  >();
 
   setMember(spaceId: string, userId: string, role: Role): this {
     this.members.set(`${spaceId}\u0000${userId}`, role);
@@ -67,6 +79,9 @@ export class FakeD1 {
     if (sql.startsWith("SELECT id FROM folders WHERE id = ? AND space_id = ?")) {
       const folder = this.folders.get(String(args[0]));
       return folder && folder.space_id === args[1] ? { id: folder.id } : null;
+    }
+    if (sql.startsWith("SELECT slug, space_id, doc_id, title, markdown, published_by, published_at FROM published_pages WHERE slug = ?")) {
+      return this.publishedPages.get(String(args[0])) ?? null;
     }
     throw new Error(`FakeD1: unsupported first() query: ${sql}`);
   }
@@ -112,6 +127,27 @@ export class FakeD1 {
           updated_at: updatedAt,
         });
       }
+      return;
+    }
+    if (sql.startsWith("INSERT INTO published_pages")) {
+      const [slug, spaceId, docId, title, markdown, publishedBy, publishedAt] = args as [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        number,
+      ];
+      this.publishedPages.set(slug, {
+        slug,
+        space_id: spaceId,
+        doc_id: docId,
+        title,
+        markdown,
+        published_by: publishedBy,
+        published_at: publishedAt,
+      });
       return;
     }
     throw new Error(`FakeD1: unsupported run() query: ${sql}`);

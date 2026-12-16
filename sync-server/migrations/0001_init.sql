@@ -33,3 +33,15 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 
 CREATE INDEX IF NOT EXISTS documents_by_folder ON documents(space_id, folder_id);
+
+CREATE TABLE IF NOT EXISTS published_pages (
+    slug TEXT PRIMARY KEY NOT NULL,
+    space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    doc_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    published_by TEXT NOT NULL,
+    published_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS published_pages_by_space ON published_pages(space_id, doc_id);

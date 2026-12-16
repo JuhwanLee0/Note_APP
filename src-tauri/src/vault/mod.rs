@@ -101,6 +101,13 @@ pub struct SaveNoteResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RenameNoteResult {
+    pub note: NoteMeta,
+    pub updated_backlink_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NoteMetadataRecord {
     pub note_id: String,
     pub file_path: String,
@@ -547,6 +554,166 @@ impl VaultState {
     ) -> Result<Vec<AttachmentRecord>, VaultError> {
         Ok(attachments::list_attachments(&self.conn, folder_path)?)
     }
+
+    pub fn rename_note(
+        &mut self,
+        old_file_path: &str,
+        new_title: &str,
+    ) -> Result<RenameNoteResult, VaultError> {
+        let clean_title = normalize_nfc(new_title.trim());
+        if clean_title.is_empty() {
+            return Err(VaultError::InvalidPath("new title cannot be empty".into()));
+        }
+
+        let old_abs = resolve_safe_path(&self.root, old_file_path)?;
+        let old_rel = frontmatter::relative_path(&self.root, &old_abs);
+        let folder_path = db::derive_folder_path(&old_rel);
+        let safe_stem: String = clean_title
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                _ => c,
+            })
+            .collect();
+        let new_rel = if folder_path.is_empty() {
+            format!("{safe_stem}.md")
+        } else {
+            format!("{folder_path}/{safe_stem}.md")
+        };
+
+        let old_bytes = fs::read(&old_abs).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VaultError::NotFound(old_file_path.to_string())
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
+        let old_content = String::from_utf8(old_bytes)
+            .map_err(|_| VaultError::InvalidUtf8(old_file_path.to_string()))?;
+        let old_split = Frontmatter::split(&old_content);
+        let old_title = derive_title(&old_split.frontmatter, &old_rel, old_split.body);
+        let old_no_ext = old_rel.strip_suffix(".md").unwrap_or(&old_rel).to_string();
+        let new_no_ext = new_rel.strip_suffix(".md").unwrap_or(&new_rel).to_string();
+
+        let new_abs = resolve_safe_path(&self.root, &new_rel)?;
+        if new_abs != old_abs && new_abs.exists() {
+            return Err(VaultError::Conflict(format!(
+                "target note already exists: {new_rel}"
+            )));
+        }
+
+        let mut fm = old_split.frontmatter.clone();
+        let id = fm
+            .linknote_id()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        fm.set_linknote_id(&id);
+        fm.set("title", &format!("\"{}\"", clean_title.replace('"', "\\\"")));
+        let rendered_target = fm.render(old_split.body);
+
+        atomic_write(&new_abs, &rendered_target)?;
+        if new_abs != old_abs {
+            let _ = fs::remove_file(&old_abs);
+            db::remove_note_by_path(&mut self.conn, &old_rel)?;
+        }
+
+        let new_hash = sha256_hex(rendered_target.as_bytes());
+        let updated_at = now_millis();
+        let note_meta = NoteMeta {
+            id,
+            file_path: new_rel.clone(),
+            title: clean_title.clone(),
+            content_hash: new_hash,
+            updated_at,
+        };
+        db::upsert_note_with_frontmatter(&mut self.conn, &note_meta, old_split.body, &fm)?;
+
+        // Scan all other markdown files and rewrite backlinks preserving aliases
+        let mut updated_backlink_count = 0usize;
+        let all_files = frontmatter::collect_markdown_files(&self.root)?;
+        for path in all_files {
+            if path == new_abs {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let (rewritten, count) = rewrite_wikilinks_in_markdown(
+                &raw,
+                &old_title,
+                &clean_title,
+                &old_no_ext,
+                &new_no_ext,
+            );
+            if count > 0 {
+                atomic_write(&path, &rewritten)?;
+                updated_backlink_count += count;
+            }
+        }
+
+        self.sync_index()?;
+        Ok(RenameNoteResult {
+            note: note_meta,
+            updated_backlink_count,
+        })
+    }
+}
+
+fn rewrite_wikilinks_in_markdown(
+    markdown: &str,
+    old_title: &str,
+    new_title: &str,
+    old_no_ext: &str,
+    new_no_ext: &str,
+) -> (String, usize) {
+    let old_title_key = normalize_nfc(old_title.trim()).to_lowercase();
+    let old_path_key = normalize_nfc(old_no_ext.trim()).to_lowercase();
+
+    let mut out = String::with_capacity(markdown.len());
+    let mut cursor = 0usize;
+    let mut replacements = 0usize;
+
+    while let Some(rel_start) = markdown[cursor..].find("[[") {
+        let start = cursor + rel_start;
+        let inner_start = start + 2;
+        let Some(rel_end) = markdown[inner_start..].find("]]") else {
+            break;
+        };
+        let end = inner_start + rel_end;
+        let inner = &markdown[inner_start..end];
+        out.push_str(&markdown[cursor..start]);
+
+        if !inner.contains('\n') {
+            let (raw_target, alias) = match inner.split_once('|') {
+                Some((t, a)) => (t.trim(), Some(a.trim())),
+                None => (inner.trim(), None),
+            };
+            let key = normalize_nfc(raw_target).to_lowercase();
+            let replacement_target = if key == old_title_key {
+                Some(new_title)
+            } else if key == old_path_key {
+                Some(new_no_ext)
+            } else {
+                None
+            };
+
+            if let Some(next_target) = replacement_target {
+                replacements += 1;
+                if let Some(a) = alias {
+                    out.push_str(&format!("[[{next_target}|{a}]]"));
+                } else {
+                    out.push_str(&format!("[[{next_target}]]"));
+                }
+            } else {
+                out.push_str(&markdown[start..end + 2]);
+            }
+        } else {
+            out.push_str(&markdown[start..end + 2]);
+        }
+        cursor = end + 2;
+    }
+
+    out.push_str(&markdown[cursor..]);
+    (out, replacements)
 }
 
 fn meta_from_content(

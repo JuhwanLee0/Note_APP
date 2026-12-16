@@ -96,3 +96,8 @@ export interface SaveAttachmentPayload {
   fileName: string;
   bytes: number[];
 }
+
+export interface RenameNoteResult {
+  note: NoteMeta;
+  updatedBacklinkCount: number;
+}

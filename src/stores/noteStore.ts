@@ -54,6 +54,7 @@ interface NoteState {
     noteId: string,
     patch: Omit<UpdateNoteMetadataPayload, 'filePath' | 'expectedHash'>
   ) => Promise<void>;
+  renameActiveNote: (newTitle: string) => Promise<number>;
   openOrCreateWikiLink: (targetText: string) => Promise<NoteDocument>;
   linkMentionInNote: (sourceNoteId: string, matchedText: string, targetTitle: string) => Promise<void>;
   applyTemplateToNewNote: (templateId: string, customTitle?: string) => Promise<NoteDocument>;
@@ -365,6 +366,20 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         conflictMessage: err instanceof Error ? err.message : '메타데이터 저장 실패',
       });
     }
+  },
+
+  renameActiveNote: async (newTitle: string) => {
+    const { notes, activeNoteId } = get();
+    const current = notes.find((n) => n.id === activeNoteId);
+    if (!current) return 0;
+
+    const result = await vaultAdapter.renameNote(current.filePath, newTitle);
+    await get().refreshIndexState();
+    set({
+      activeNoteId: result.note.id,
+      lastSavedAt: result.note.updatedAt,
+    });
+    return result.updatedBacklinkCount;
   },
 
   openOrCreateWikiLink: async (targetText: string) => {

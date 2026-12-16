@@ -553,3 +553,32 @@ fn saves_attachments_inside_note_folder_and_indexes_background_ocr() {
     assert_eq!(hits[0].file_path, "선교회/회의.md");
     assert!(hits[0].snippet.contains("[첨부 OCR]"));
 }
+
+#[test]
+fn rename_note_updates_backlinks_and_preserves_aliases() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let target = save(&mut vault, "사역/구 계획.md", "# 구 계획\n\n내용", None);
+    save(
+        &mut vault,
+        "회의록.md",
+        "# 회의록\n\n참고 [[구 계획]] 그리고 [[구 계획|요약본]] 그리고 [[사역/구 계획]]",
+        None,
+    );
+
+    let renamed = vault.rename_note("사역/구 계획.md", "새 사역 계획").unwrap();
+    assert_eq!(renamed.note.file_path, "사역/새 사역 계획.md");
+    assert_eq!(renamed.note.title, "새 사역 계획");
+    assert_eq!(renamed.updated_backlink_count, 3);
+    assert!(!env.vault_dir.join("사역/구 계획.md").exists());
+    assert!(env.vault_dir.join("사역/새 사역 계획.md").exists());
+
+    let ref_doc = vault.read_note("회의록.md").unwrap();
+    assert!(ref_doc.content.contains("[[새 사역 계획]]"));
+    assert!(ref_doc.content.contains("[[새 사역 계획|요약본]]"));
+    assert!(ref_doc.content.contains("[[사역/새 사역 계획]]"));
+
+    let backlinks = vault.get_backlinks(&target.note.id).unwrap();
+    assert_eq!(backlinks.len(), 3);
+}
