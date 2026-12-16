@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::vault::{
-    sha256_hex, SaveNotePayload, VaultError, VaultState,
+    sha256_hex, SaveNotePayload, UpdateNoteMetadataPayload, VaultError, VaultState,
 };
 
 struct TempEnv {
@@ -423,4 +423,63 @@ fn incremental_reindex_rebuilds_after_external_changes_deletes_and_db_loss() {
         VaultState::open_with_data_dir(Path::new(&missing), &env.data_dir),
         Err(VaultError::InvalidPath(_))
     ));
+}
+
+#[test]
+fn trigram_korean_compound_search_and_metadata_caching() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    save(
+        &mut vault,
+        "사역/캠퍼스.md",
+        "---\nstatus: \"진행중\"\ndue_date: \"2026-12-20\"\nassignee: \"김간사\"\ntags: [\"전도\", \"캠퍼스\"]\ncustom_note: keep\n---\n# 캠퍼스 문서\n\n내년 선교사역계획 초안을 정리합니다.\n",
+        None,
+    );
+    save(
+        &mut vault,
+        "기도/중보.md",
+        "# 중보\n\n금요 기도회 안내",
+        None,
+    );
+
+    // Both 2-char substring ("사역") and 3-char trigram ("교사역") match "선교사역계획".
+    let two_char = vault.search_notes("사역").unwrap();
+    assert_eq!(two_char.len(), 1);
+    assert_eq!(two_char[0].file_path, "사역/캠퍼스.md");
+
+    let three_char = vault.search_notes("교사역").unwrap();
+    assert_eq!(three_char.len(), 1);
+    assert_eq!(three_char[0].file_path, "사역/캠퍼스.md");
+
+    // Folders and note_metadata are cached in SQLite.
+    let folders = vault.list_folders().unwrap();
+    assert_eq!(folders, vec!["기도".to_string(), "사역".to_string()]);
+
+    let meta_list = vault.list_note_metadata(Some("사역")).unwrap();
+    assert_eq!(meta_list.len(), 1);
+    assert_eq!(meta_list[0].status, "진행중");
+    assert_eq!(meta_list[0].due_date.as_deref(), Some("2026-12-20"));
+    assert_eq!(meta_list[0].assignee.as_deref(), Some("김간사"));
+    assert_eq!(meta_list[0].tags, vec!["전도".to_string(), "캠퍼스".to_string()]);
+
+    // Updating metadata updates frontmatter + SQLite cache while preserving unknown fields & body.
+    let updated = vault
+        .update_note_metadata(UpdateNoteMetadataPayload {
+            file_path: "사역/캠퍼스.md".into(),
+            title: None,
+            status: Some("완료".into()),
+            due_date: Some("2026-12-25".into()),
+            assignee: Some("이리더".into()),
+            tags: Some(vec!["완료".into(), "사역".into()]),
+            expected_hash: None,
+        })
+        .unwrap();
+    assert_eq!(updated.status, "완료");
+    assert_eq!(updated.due_date.as_deref(), Some("2026-12-25"));
+    assert_eq!(updated.assignee.as_deref(), Some("이리더"));
+
+    let on_disk = fs::read_to_string(env.vault_dir.join("사역/캠퍼스.md")).unwrap();
+    assert!(on_disk.contains("custom_note: keep"));
+    assert!(on_disk.contains("내년 선교사역계획 초안을 정리합니다."));
 }

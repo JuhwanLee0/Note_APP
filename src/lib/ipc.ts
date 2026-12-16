@@ -3,9 +3,11 @@ import type {
   BacklinkItem,
   NoteDocument,
   NoteMeta,
+  NoteMetadataRecord,
   SaveNotePayload,
   SaveNoteResult,
   SearchResult,
+  UpdateNoteMetadataPayload,
   VaultInfo,
 } from '../types';
 
@@ -26,4 +28,14 @@ export const ipc = {
 
   getBacklinks: (noteId: string) =>
     invoke<BacklinkItem[]>('get_backlinks', { noteId }),
+
+  listNoteMetadata: (folderPath?: string | null) =>
+    invoke<NoteMetadataRecord[]>('list_note_metadata', {
+      folderPath: folderPath ?? null,
+    }),
+
+  listFolders: () => invoke<string[]>('list_folders'),
+
+  updateNoteMetadata: (payload: UpdateNoteMetadataPayload) =>
+    invoke<NoteMetadataRecord>('update_note_metadata', { payload }),
 };

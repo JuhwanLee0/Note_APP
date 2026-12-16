@@ -2,10 +2,11 @@ use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::vault::frontmatter::normalize_nfc;
-use crate::vault::{BacklinkItem, NoteMeta, SearchResult};
+use crate::vault::frontmatter::{normalize_nfc, Frontmatter};
+use crate::vault::{BacklinkItem, NoteMeta, NoteMetadataRecord, SearchResult};
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WikiLink {
@@ -17,8 +18,32 @@ pub fn init_index_db(db_path: &str) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(db_path)?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    conn.execute_batch(SCHEMA_SQL)?;
+
+    let current_version: i64 =
+        conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if current_version < SCHEMA_VERSION {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS attachments;
+             DROP TABLE IF EXISTS note_metadata;
+             DROP TABLE IF EXISTS note_links;
+             DROP TABLE IF EXISTS notes_fts;
+             DROP TABLE IF EXISTS notes;",
+        )?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    } else {
+        conn.execute_batch(SCHEMA_SQL)?;
+    }
+
     Ok(conn)
+}
+
+pub fn derive_folder_path(file_path: &str) -> String {
+    let normalized = file_path.replace('\\', "/");
+    match normalized.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
 }
 
 /// Extract `[[target]]` and `[[target|alias]]` links from markdown body.
@@ -51,10 +76,26 @@ pub fn extract_wikilinks(body: &str) -> Vec<WikiLink> {
     links
 }
 
-pub fn upsert_note(conn: &mut Connection, meta: &NoteMeta, body: &str) -> Result<(), rusqlite::Error> {
+pub fn upsert_note(
+    conn: &mut Connection,
+    meta: &NoteMeta,
+    body: &str,
+) -> Result<(), rusqlite::Error> {
+    upsert_note_with_frontmatter(conn, meta, body, &Frontmatter::default())
+}
+
+pub fn upsert_note_with_frontmatter(
+    conn: &mut Connection,
+    meta: &NoteMeta,
+    body: &str,
+    fm: &Frontmatter,
+) -> Result<(), rusqlite::Error> {
     let title = normalize_nfc(&meta.title);
     let normalized_body = normalize_nfc(body);
     let links = extract_wikilinks(body);
+    let (status, due_date, assignee, tags) = fm.metadata_props();
+    let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+    let folder_path = derive_folder_path(&meta.file_path);
 
     let tx = conn.transaction()?;
 
@@ -65,9 +106,35 @@ pub fn upsert_note(conn: &mut Connection, meta: &NoteMeta, body: &str) -> Result
         .collect::<Result<Vec<_>, _>>()?;
     drop(old_ids_stmt);
 
+    let mut existing_ocr = String::new();
     for old_id in &old_ids {
+        if existing_ocr.is_empty() {
+            if let Ok(Some(ocr)) = tx
+                .query_row(
+                    "SELECT ocr_text FROM notes_fts WHERE note_id = ?1",
+                    params![old_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            {
+                existing_ocr = ocr;
+            }
+        }
         tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![old_id])?;
     }
+
+    // Also re-aggregate any OCR text from attachments linked to this note ID
+    if existing_ocr.is_empty() {
+        let mut att_stmt = tx.prepare(
+            "SELECT ocr_text FROM attachments WHERE note_id = ?1 AND ocr_text != ''",
+        )?;
+        let texts: Vec<String> = att_stmt
+            .query_map(params![meta.id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(att_stmt);
+        existing_ocr = texts.join("\n");
+    }
+
     tx.execute(
         "DELETE FROM notes WHERE file_path = ?1 OR id = ?2",
         params![meta.file_path, meta.id],
@@ -86,8 +153,24 @@ pub fn upsert_note(conn: &mut Connection, meta: &NoteMeta, body: &str) -> Result
     )?;
 
     tx.execute(
-        "INSERT INTO notes_fts (note_id, title, body) VALUES (?1, ?2, ?3)",
-        params![meta.id, title, normalized_body],
+        "INSERT INTO notes_fts (note_id, title, body, ocr_text) VALUES (?1, ?2, ?3, ?4)",
+        params![meta.id, title, normalized_body, existing_ocr],
+    )?;
+
+    tx.execute(
+        "INSERT INTO note_metadata (note_id, file_path, folder_path, title, status, due_date, assignee, tags_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            meta.id,
+            meta.file_path,
+            folder_path,
+            title,
+            status,
+            due_date,
+            assignee,
+            tags_json,
+            meta.updated_at
+        ],
     )?;
 
     for link in &links {
@@ -100,6 +183,36 @@ pub fn upsert_note(conn: &mut Connection, meta: &NoteMeta, body: &str) -> Result
 
     tx.commit()?;
     resolve_all_links(conn)?;
+    Ok(())
+}
+
+pub fn refresh_note_ocr_fts(conn: &mut Connection, note_id: &str) -> Result<(), rusqlite::Error> {
+    let note_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT title, body FROM notes_fts WHERE note_id = ?1",
+            params![note_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((title, body)) = note_row else {
+        return Ok(());
+    };
+
+    let mut att_stmt = conn.prepare(
+        "SELECT ocr_text FROM attachments WHERE note_id = ?1 AND ocr_text != '' ORDER BY updated_at ASC",
+    )?;
+    let texts: Vec<String> = att_stmt
+        .query_map(params![note_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(att_stmt);
+    let combined_ocr = normalize_nfc(&texts.join("\n"));
+
+    conn.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note_id])?;
+    conn.execute(
+        "INSERT INTO notes_fts (note_id, title, body, ocr_text) VALUES (?1, ?2, ?3, ?4)",
+        params![note_id, title, body, combined_ocr],
+    )?;
     Ok(())
 }
 
@@ -221,6 +334,58 @@ pub fn all_note_paths(conn: &Connection) -> Result<Vec<String>, rusqlite::Error>
     Ok(rows)
 }
 
+pub fn list_note_metadata(
+    conn: &Connection,
+    folder_path: Option<&str>,
+) -> Result<Vec<NoteMetadataRecord>, rusqlite::Error> {
+    let sql = if folder_path.is_some() {
+        "SELECT note_id, file_path, folder_path, title, status, due_date, assignee, tags_json, updated_at
+         FROM note_metadata
+         WHERE folder_path = ?1
+         ORDER BY updated_at DESC, file_path ASC"
+    } else {
+        "SELECT note_id, file_path, folder_path, title, status, due_date, assignee, tags_json, updated_at
+         FROM note_metadata
+         ORDER BY updated_at DESC, file_path ASC"
+    };
+
+    let mut stmt = conn.prepare(sql)?;
+    let mapper = |row: &rusqlite::Row<'_>| -> Result<NoteMetadataRecord, rusqlite::Error> {
+        let tags_json: String = row.get(7)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        Ok(NoteMetadataRecord {
+            note_id: row.get(0)?,
+            file_path: row.get(1)?,
+            folder_path: row.get(2)?,
+            title: row.get(3)?,
+            status: row.get(4)?,
+            due_date: row.get(5)?,
+            assignee: row.get(6)?,
+            tags,
+            updated_at: row.get(8)?,
+        })
+    };
+
+    let rows = if let Some(fp) = folder_path {
+        stmt.query_map(params![fp], mapper)?
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([], mapper)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(rows)
+}
+
+pub fn list_folders(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT folder_path FROM note_metadata WHERE folder_path != '' ORDER BY folder_path ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub fn search_notes(
     conn: &Connection,
     raw_query: &str,
@@ -232,7 +397,8 @@ pub fn search_notes(
     let needle = query.to_lowercase();
 
     let mut fts_scores: HashMap<String, f64> = HashMap::new();
-    if let Some(fts_query) = build_fts_query(&query) {
+    // FTS5 trigram tokenizer matches substrings of length >= 3 characters.
+    if let Some(fts_query) = build_trigram_fts_query(&query) {
         let mut stmt =
             conn.prepare("SELECT note_id, bm25(notes_fts) FROM notes_fts WHERE notes_fts MATCH ?1")?;
         let iter = stmt.query_map(params![fts_query], |row| {
@@ -245,28 +411,31 @@ pub fn search_notes(
     }
 
     let mut stmt = conn.prepare(
-        "SELECT n.id, n.title, n.file_path, f.body
+        "SELECT n.id, n.title, n.file_path, f.body, f.ocr_text
          FROM notes n
          JOIN notes_fts f ON f.note_id = n.id",
     )?;
-    let rows: Vec<(String, String, String, String)> = stmt
+    let rows: Vec<(String, String, String, String, String)> = stmt
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
     let mut results = Vec::new();
-    for (note_id, title, file_path, body) in rows {
+    for (note_id, title, file_path, body, ocr_text) in rows {
         let norm_title = normalize_nfc(&title);
         let norm_body = normalize_nfc(&body);
+        let norm_ocr = normalize_nfc(&ocr_text);
         let title_lower = norm_title.to_lowercase();
         let body_lower = norm_body.to_lowercase();
+        let ocr_lower = norm_ocr.to_lowercase();
 
         let title_rank = if title_lower == needle {
             Some(0.0)
@@ -279,6 +448,7 @@ pub fn search_notes(
         };
 
         let body_contains = body_lower.contains(&needle);
+        let ocr_contains = ocr_lower.contains(&needle);
         let fts_hit = fts_scores.get(&note_id).copied();
 
         let rank = if let Some(rank) = title_rank {
@@ -289,13 +459,21 @@ pub fn search_notes(
             }
         } else if fts_hit.is_some() {
             3.0
-        } else if body_contains {
+        } else if body_contains || ocr_contains {
             4.0
         } else {
             continue;
         };
 
-        let snippet = build_snippet(&norm_title, &norm_body, &title_lower, &body_lower, &needle);
+        let snippet = build_snippet(
+            &norm_title,
+            &norm_body,
+            &norm_ocr,
+            &title_lower,
+            &body_lower,
+            &ocr_lower,
+            &needle,
+        );
         results.push(SearchResult {
             note_id,
             title: norm_title,
@@ -316,11 +494,11 @@ pub fn search_notes(
     Ok(results)
 }
 
-fn build_fts_query(query: &str) -> Option<String> {
+fn build_trigram_fts_query(query: &str) -> Option<String> {
     let terms: Vec<String> = query
         .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|token| format!("\"{}\"*", token.replace('"', "\"\"")))
+        .filter(|t| t.chars().count() >= 3)
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
         .collect();
     if terms.is_empty() {
         None
@@ -332,25 +510,19 @@ fn build_fts_query(query: &str) -> Option<String> {
 fn build_snippet(
     title: &str,
     body: &str,
+    ocr_text: &str,
     title_lower: &str,
     body_lower: &str,
+    ocr_lower: &str,
     needle: &str,
 ) -> String {
     if let Some(byte_pos) = body_lower.find(needle) {
-        let char_pos = body_lower[..byte_pos].chars().count();
-        let needle_chars = needle.chars().count();
-        let body_chars: Vec<char> = body.chars().collect();
-        let start = char_pos.saturating_sub(40);
-        let end = (char_pos + needle_chars + 60).min(body_chars.len());
-        let mut snippet = String::new();
-        if start > 0 {
-            snippet.push('…');
-        }
-        snippet.extend(&body_chars[start..end]);
-        if end < body_chars.len() {
-            snippet.push('…');
-        }
-        return snippet;
+        return slice_around(body, body_lower, byte_pos, needle.chars().count());
+    }
+
+    if let Some(byte_pos) = ocr_lower.find(needle) {
+        let excerpt = slice_around(ocr_text, ocr_lower, byte_pos, needle.chars().count());
+        return format!("[첨부 OCR] {excerpt}");
     }
 
     if title_lower.contains(needle) {
@@ -358,6 +530,22 @@ fn build_snippet(
     }
 
     body.chars().take(120).collect()
+}
+
+fn slice_around(text: &str, text_lower: &str, byte_pos: usize, needle_chars: usize) -> String {
+    let char_pos = text_lower[..byte_pos].chars().count();
+    let chars: Vec<char> = text.chars().collect();
+    let start = char_pos.saturating_sub(40);
+    let end = (char_pos + needle_chars + 60).min(chars.len());
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(&chars[start..end]);
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
 }
 
 pub fn get_backlinks(

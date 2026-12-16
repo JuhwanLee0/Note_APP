@@ -1,25 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
+  Calendar,
   CheckCircle2,
   FileEdit,
   FilePlus2,
   FileText,
+  Folder,
   FolderOpen,
+  Kanban,
   Network,
   Search,
   Sparkles,
+  Table2,
 } from 'lucide-react';
+import { CalendarView } from './components/Database/CalendarView';
+import { KanbanView } from './components/Database/KanbanView';
+import { TableView } from './components/Database/TableView';
 import { NoteEditor } from './components/Editor/NoteEditor';
 import { GraphView } from './components/Graph/GraphView';
 import { QuickOpenModal } from './components/Modals/QuickOpenModal';
 import { BacklinksPanel } from './components/Sidebar/BacklinksPanel';
+import { deriveFolderPath } from './features/database/frontmatterProps';
+import { isTauriEnv } from './lib/vaultAdapter';
 import { useNoteStore } from './stores/noteStore';
+
+type ViewMode = 'editor' | 'table' | 'kanban' | 'calendar' | 'graph';
 
 export default function App() {
   const {
     vaultPath,
     vaultReady,
     notes,
+    metadataRecords,
+    folders,
+    selectedFolder,
     activeNoteId,
     templates,
     backlinks,
@@ -28,11 +43,14 @@ export default function App() {
     conflictMessage,
     quickOpenVisible,
     initVault,
+    refreshIndexState,
     chooseVaultFolder,
+    setSelectedFolder,
     clearConflict,
     selectNote,
     createNote,
     updateActiveContent,
+    updateMetadata,
     openOrCreateWikiLink,
     linkMentionInNote,
     applyTemplateToNewNote,
@@ -40,11 +58,24 @@ export default function App() {
   } = useNoteStore();
 
   const [showTemplates, setShowTemplates] = useState(false);
-  const [viewMode, setViewMode] = useState<'editor' | 'graph'>('editor');
+  const [viewMode, setViewMode] = useState<ViewMode>('editor');
 
   useEffect(() => {
     initVault();
   }, [initVault]);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let unlisten: (() => void) | undefined;
+    listen('vault:changed', () => {
+      refreshIndexState();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshIndexState]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -57,12 +88,22 @@ export default function App() {
         createNote('새 노트');
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
         e.preventDefault();
-        setViewMode((m) => (m === 'editor' ? 'graph' : 'editor'));
+        setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [createNote, setQuickOpenVisible]);
+
+  const filteredNotes = useMemo(() => {
+    if (!selectedFolder) return notes;
+    return notes.filter((n) => deriveFolderPath(n.filePath) === selectedFolder);
+  }, [notes, selectedFolder]);
+
+  const filteredMetadata = useMemo(() => {
+    if (!selectedFolder) return metadataRecords;
+    return metadataRecords.filter((m) => m.folderPath === selectedFolder);
+  }, [metadataRecords, selectedFolder]);
 
   const activeNote = notes.find((n) => n.id === activeNoteId) ?? null;
 
@@ -77,7 +118,7 @@ export default function App() {
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setViewMode((m) => (m === 'editor' ? 'graph' : 'editor'))}
+              onClick={() => setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'))}
               className={`rounded p-1.5 transition-colors ${
                 viewMode === 'graph'
                   ? 'bg-indigo-500/20 text-indigo-300'
@@ -157,11 +198,49 @@ export default function App() {
           </div>
         )}
 
+        {/* Folders */}
+        {folders.length > 0 && (
+          <div className="mb-3">
+            <div className="mb-1 px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              폴더
+            </div>
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => setSelectedFolder(null)}
+                className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs ${
+                  selectedFolder === null
+                    ? 'bg-zinc-800 font-medium text-zinc-100'
+                    : 'text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200'
+                }`}
+              >
+                <Folder className="h-3.5 w-3.5 shrink-0" />
+                <span>전체 노트</span>
+              </button>
+              {folders.map((folder) => (
+                <button
+                  key={folder}
+                  type="button"
+                  onClick={() => setSelectedFolder(folder)}
+                  className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs ${
+                    selectedFolder === folder
+                      ? 'bg-indigo-500/20 font-medium text-indigo-200'
+                      : 'text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200'
+                  }`}
+                >
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-400/80" />
+                  <span className="truncate">{folder}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="mb-1.5 px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-          노트 ({notes.length})
+          노트 ({filteredNotes.length})
         </div>
         <div className="flex-1 space-y-0.5 overflow-y-auto">
-          {notes.map((n) => {
+          {filteredNotes.map((n) => {
             const isActive = n.id === activeNoteId;
             return (
               <button
@@ -185,34 +264,33 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Center Area: Editor or Graph View */}
+      {/* Center Area */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex items-center justify-between border-b border-zinc-800/70 bg-zinc-950 px-6 py-2 text-xs">
           <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5">
-            <button
-              type="button"
-              onClick={() => setViewMode('editor')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
-                viewMode === 'editor'
-                  ? 'bg-zinc-800 font-medium text-zinc-100'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <FileEdit className="h-3.5 w-3.5" />
-              <span>에디터</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('graph')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
-                viewMode === 'graph'
-                  ? 'bg-indigo-500/25 font-medium text-indigo-200'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Network className="h-3.5 w-3.5" />
-              <span>그래프 뷰</span>
-            </button>
+            {(
+              [
+                ['editor', '에디터', FileEdit],
+                ['table', '표', Table2],
+                ['kanban', '칸반', Kanban],
+                ['calendar', '캘린더', Calendar],
+                ['graph', '그래프', Network],
+              ] as const
+            ).map(([mode, label, Icon]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setViewMode(mode)}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
+                  viewMode === mode
+                    ? 'bg-indigo-500/25 font-medium text-indigo-200'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
 
           <span className="flex items-center gap-1.5 text-zinc-500">
@@ -245,6 +323,45 @@ export default function App() {
             onCreateNoteFromGhost={async (title) => {
               await createNote(title);
               setViewMode('editor');
+            }}
+          />
+        ) : viewMode === 'table' ? (
+          <TableView
+            records={filteredMetadata}
+            selectedFolder={selectedFolder}
+            onSelectNote={(id) => {
+              selectNote(id);
+              setViewMode('editor');
+            }}
+            onUpdateMetadata={(id, patch) => updateMetadata(id, patch)}
+            onCreateInFolder={() => {
+              setViewMode('editor');
+              createNote('새 사역 항목');
+            }}
+          />
+        ) : viewMode === 'kanban' ? (
+          <KanbanView
+            records={filteredMetadata}
+            selectedFolder={selectedFolder}
+            onSelectNote={(id) => {
+              selectNote(id);
+              setViewMode('editor');
+            }}
+            onUpdateStatus={(id, status) => updateMetadata(id, { status })}
+          />
+        ) : viewMode === 'calendar' ? (
+          <CalendarView
+            records={filteredMetadata}
+            onSelectNote={(id) => {
+              selectNote(id);
+              setViewMode('editor');
+            }}
+            onCreateNoteForDate={(dueDate) => {
+              setViewMode('editor');
+              createNote(
+                `일정 ${dueDate}`,
+                `---\nstatus: "대기"\ndue_date: "${dueDate}"\n---\n# 일정 ${dueDate}\n\n`
+              );
             }}
           />
         ) : activeNote ? (
@@ -295,7 +412,7 @@ export default function App() {
       </main>
 
       {/* Right Backlinks Sidebar */}
-      {activeNote && (
+      {activeNote && viewMode === 'editor' && (
         <BacklinksPanel
           activeNote={activeNote}
           allNotes={notes}

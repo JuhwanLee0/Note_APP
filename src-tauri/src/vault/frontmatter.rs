@@ -146,6 +146,63 @@ impl Frontmatter {
         self.set("linknote_id", &format!("\"{id}\""));
     }
 
+    pub fn remove(&mut self, key: &str) {
+        self.lines.retain(|line| {
+            split_key_value(line)
+                .map(|(k, _)| k != key)
+                .unwrap_or(true)
+        });
+    }
+
+    pub fn parse_tags(&self) -> Vec<String> {
+        let Some(raw) = self.get("tags") else {
+            return Vec::new();
+        };
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        inner
+            .split(',')
+            .map(|part| unquote(part.trim()))
+            .map(|s| normalize_nfc(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn set_tags(&mut self, tags: &[String]) {
+        if tags.is_empty() {
+            self.remove("tags");
+            return;
+        }
+        let rendered = tags
+            .iter()
+            .map(|t| format!("\"{}\"", t.trim().replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.set("tags", &format!("[{rendered}]"));
+    }
+
+    pub fn metadata_props(&self) -> (String, Option<String>, Option<String>, Vec<String>) {
+        let status = self
+            .get("status")
+            .map(|s| normalize_nfc(s.trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "대기".to_string());
+        let due_date = self
+            .get("due_date")
+            .or_else(|| self.get("date"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let assignee = self
+            .get("assignee")
+            .map(|s| normalize_nfc(s.trim()))
+            .filter(|s| !s.is_empty());
+        let tags = self.parse_tags();
+        (status, due_date, assignee, tags)
+    }
+
     pub fn render(&self, body: &str) -> String {
         let mut out = String::from("---\n");
         for line in &self.lines {

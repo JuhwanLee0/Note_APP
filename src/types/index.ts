@@ -1,9 +1,13 @@
 export type FolderSyncMode = 'local_only' | 'cloud_private' | 'cloud_shared';
 
+export type NoteStatus = '대기' | '진행중' | '완료';
+
 export interface FolderSyncConfig {
   folderPath: string;
   syncMode: FolderSyncMode;
   spaceId: string | null;
+  folderId?: string | null;
+  role?: 'reader' | 'editor' | 'admin';
   updatedAt: number;
 }
 
@@ -22,6 +26,28 @@ export interface NoteMeta {
 
 export interface NoteDocument extends NoteMeta {
   content: string;
+}
+
+export interface NoteMetadataRecord {
+  noteId: string;
+  filePath: string;
+  folderPath: string;
+  title: string;
+  status: NoteStatus;
+  dueDate: string | null;
+  assignee: string | null;
+  tags: string[];
+  updatedAt: number;
+}
+
+export interface UpdateNoteMetadataPayload {
+  filePath: string;
+  title?: string;
+  status?: NoteStatus;
+  dueDate?: string | null;
+  assignee?: string | null;
+  tags?: string[];
+  expectedHash?: string | null;
 }
 
 export interface SearchResult {

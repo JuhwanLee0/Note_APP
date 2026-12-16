@@ -1,9 +1,21 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { ipc } from './ipc';
+import {
+  applyFrontmatterProps,
+  deriveFolderPath,
+  parseFrontmatterProps,
+  type NoteMetadataRecord,
+} from '../features/database/frontmatterProps';
 import { computeBacklinks, type BacklinkWithContext } from '../features/links/wikiLinkParser';
-import type { NoteDocument, NoteMeta, SearchResult, VaultInfo } from '../types';
+import type {
+  NoteDocument,
+  NoteMeta,
+  SearchResult,
+  UpdateNoteMetadataPayload,
+  VaultInfo,
+} from '../types';
 
-const STORAGE_KEY = 'linknote_demo_vault_v1';
+const STORAGE_KEY = 'linknote_demo_vault_v2';
 const LAST_VAULT_KEY = 'linknote_last_vault_path';
 
 export class SaveConflictError extends Error {
@@ -47,29 +59,33 @@ function simpleHash(input: string): string {
 }
 
 function injectTitleFrontmatter(content: string, title: string): string {
-  const escaped = title.replace(/"/g, '\\"');
-  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
-  if (fmMatch) {
-    const lines = fmMatch[1].split(/\r?\n/);
-    const idx = lines.findIndex((l) => /^\s*title\s*:/.test(l));
-    const titleLine = `title: "${escaped}"`;
-    if (idx >= 0) lines[idx] = titleLine;
-    else lines.push(titleLine);
-    return `---\n${lines.join('\n')}\n---\n${fmMatch[2]}`;
-  }
-  return `---\ntitle: "${escaped}"\n---\n${content}`;
+  return applyFrontmatterProps(content, { title });
 }
 
 function createSeedNotes(): NoteDocument[] {
   const now = Date.now();
+  const today = new Date();
+  const fmt = (offsetDays: number) => {
+    const d = new Date(today.getTime() + offsetDays * 86_400_000);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+  };
+
   const docs: Array<{ id: string; filePath: string; title: string; content: string }> = [
     {
       id: 'note-1',
       filePath: '회의록/선교회 주간 회의록.md',
       title: '선교회 주간 회의록',
-      content: `# 선교회 주간 회의록
+      content: `---
+status: "진행중"
+due_date: "${fmt(2)}"
+assignee: "김간사"
+tags: ["회의", "선교"]
+---
+# 선교회 주간 회의록
 
-- **일시**: 2026-12-15 10:00
+- **일시**: ${fmt(0)} 10:00
 - **참석자**: 사역팀 전체
 
 ## 이번 주 핵심 나눔
@@ -85,7 +101,13 @@ function createSeedNotes(): NoteDocument[] {
       id: 'note-2',
       filePath: '기도/2026 기도제목.md',
       title: '2026 기도제목',
-      content: `# 2026 기도제목
+      content: `---
+status: "대기"
+due_date: "${fmt(5)}"
+assignee: "중보팀"
+tags: ["기도", "공동체"]
+---
+# 2026 기도제목
 
 ## 공동체 기도제목
 - [ ] 선교회 모든 지체가 말씀과 기도로 하나 되도록
@@ -98,7 +120,13 @@ function createSeedNotes(): NoteDocument[] {
       id: 'note-3',
       filePath: '사역/전도팀 사역 계획.md',
       title: '전도팀 사역 계획',
-      content: `# 전도팀 사역 계획
+      content: `---
+status: "진행중"
+due_date: "${fmt(7)}"
+assignee: "박리더"
+tags: ["전도", "캠퍼스"]
+---
+# 전도팀 사역 계획
 
 ## 사역 목표
 - 캠퍼스 및 지역사회 섬김
@@ -113,7 +141,13 @@ function createSeedNotes(): NoteDocument[] {
       id: 'note-4',
       filePath: '말씀/로마서 12장 설교 노트.md',
       title: '로마서 12장 설교 노트',
-      content: `# 로마서 12장 설교 노트
+      content: `---
+status: "완료"
+due_date: "${fmt(-2)}"
+assignee: "이목사"
+tags: ["설교", "로마서"]
+---
+# 로마서 12장 설교 노트
 
 > 너희 몸을 하나님이 기뻐하시는 거룩한 산 제물로 드리라 (롬 12:1)
 
@@ -156,6 +190,21 @@ function saveDemoNotes(notes: NoteDocument[]): void {
   }
 }
 
+function toDemoMetadata(note: NoteDocument): NoteMetadataRecord {
+  const props = parseFrontmatterProps(note.content);
+  return {
+    noteId: note.id,
+    filePath: note.filePath,
+    folderPath: deriveFolderPath(note.filePath),
+    title: note.title,
+    status: props.status,
+    dueDate: props.dueDate,
+    assignee: props.assignee,
+    tags: props.tags,
+    updatedAt: note.updatedAt,
+  };
+}
+
 export const vaultAdapter = {
   isTauri: isTauriEnv,
 
@@ -186,6 +235,64 @@ export const vaultAdapter = {
       info: { rootPath: rootPath || '~/Documents/LinkNote-Demo', noteCount: notes.length },
       notes,
     };
+  },
+
+  async listNoteMetadata(
+    folderPath?: string | null,
+    notesSnapshot?: NoteDocument[]
+  ): Promise<NoteMetadataRecord[]> {
+    if (isTauriEnv()) {
+      return ipc.listNoteMetadata(folderPath);
+    }
+
+    const notes = notesSnapshot ?? loadDemoNotes();
+    return notes
+      .map(toDemoMetadata)
+      .filter((m) => (folderPath ? m.folderPath === folderPath : true));
+  },
+
+  async listFolders(notesSnapshot?: NoteDocument[]): Promise<string[]> {
+    if (isTauriEnv()) {
+      return ipc.listFolders();
+    }
+
+    const notes = notesSnapshot ?? loadDemoNotes();
+    const set = new Set<string>();
+    for (const n of notes) {
+      const fp = deriveFolderPath(n.filePath);
+      if (fp) set.add(fp);
+    }
+    return Array.from(set).sort();
+  },
+
+  async updateNoteMetadata(
+    payload: UpdateNoteMetadataPayload
+  ): Promise<NoteMetadataRecord> {
+    if (isTauriEnv()) {
+      return ipc.updateNoteMetadata(payload);
+    }
+
+    const notes = loadDemoNotes();
+    const idx = notes.findIndex((n) => n.filePath === payload.filePath);
+    if (idx < 0) throw new Error(`Note not found: ${payload.filePath}`);
+    const note = notes[idx];
+    const nextContent = applyFrontmatterProps(note.content, {
+      title: payload.title,
+      status: payload.status,
+      dueDate: payload.dueDate,
+      assignee: payload.assignee,
+      tags: payload.tags,
+    });
+    const updated: NoteDocument = {
+      ...note,
+      title: payload.title ?? note.title,
+      content: nextContent,
+      contentHash: simpleHash(nextContent),
+      updatedAt: Date.now(),
+    };
+    notes[idx] = updated;
+    saveDemoNotes(notes);
+    return toDemoMetadata(updated);
   },
 
   async saveNote(

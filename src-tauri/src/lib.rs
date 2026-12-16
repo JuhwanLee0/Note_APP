@@ -4,15 +4,17 @@ pub mod vault;
 use std::path::Path;
 use std::sync::Mutex;
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
+use vault::watcher::VaultWatcher;
 use vault::{
-    BacklinkItem, NoteDocument, NoteMeta, SaveNotePayload, SaveNoteResult, SearchResult, VaultInfo,
-    VaultState,
+    BacklinkItem, NoteDocument, NoteMeta, NoteMetadataRecord, SaveNotePayload, SaveNoteResult,
+    SearchResult, UpdateNoteMetadataPayload, VaultInfo, VaultState,
 };
 
 #[derive(Default)]
 pub struct AppState {
     pub vault: Mutex<Option<VaultState>>,
+    pub watcher: Mutex<Option<VaultWatcher>>,
 }
 
 fn with_vault<T>(
@@ -30,14 +32,31 @@ fn with_vault<T>(
 }
 
 #[tauri::command]
-fn open_vault(root_path: String, state: State<'_, AppState>) -> Result<VaultInfo, String> {
+fn open_vault(
+    root_path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<VaultInfo, String> {
     let opened = VaultState::open(Path::new(&root_path)).map_err(|e| e.to_string())?;
     let note_count = opened.note_count().map_err(|e| e.to_string())?;
-    let mut guard = state
-        .vault
-        .lock()
-        .map_err(|_| "Vault state lock poisoned".to_string())?;
-    *guard = Some(opened);
+    let watcher_root = opened.root().to_path_buf();
+
+    {
+        let mut guard = state
+            .vault
+            .lock()
+            .map_err(|_| "Vault state lock poisoned".to_string())?;
+        *guard = Some(opened);
+    }
+
+    if let Ok(watcher) = VaultWatcher::start(&watcher_root, move || {
+        let _ = app.emit("vault:changed", ());
+    }) {
+        if let Ok(mut w_guard) = state.watcher.lock() {
+            *w_guard = Some(watcher);
+        }
+    }
+
     Ok(VaultInfo {
         root_path,
         note_count,
@@ -75,6 +94,27 @@ fn get_backlinks(
     with_vault(&state, |vault| vault.get_backlinks(&note_id))
 }
 
+#[tauri::command]
+fn list_note_metadata(
+    folder_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<NoteMetadataRecord>, String> {
+    with_vault(&state, |vault| vault.list_note_metadata(folder_path.as_deref()))
+}
+
+#[tauri::command]
+fn list_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    with_vault(&state, |vault| vault.list_folders())
+}
+
+#[tauri::command]
+fn update_note_metadata(
+    payload: UpdateNoteMetadataPayload,
+    state: State<'_, AppState>,
+) -> Result<NoteMetadataRecord, String> {
+    with_vault(&state, |vault| vault.update_note_metadata(payload))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -88,6 +128,9 @@ pub fn run() {
             save_note,
             search_notes,
             get_backlinks,
+            list_note_metadata,
+            list_folders,
+            update_note_metadata,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

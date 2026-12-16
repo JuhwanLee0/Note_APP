@@ -1,4 +1,5 @@
 pub mod frontmatter;
+pub mod watcher;
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -91,6 +92,32 @@ pub struct SaveNotePayload {
 pub struct SaveNoteResult {
     pub note: NoteMeta,
     pub conflict: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteMetadataRecord {
+    pub note_id: String,
+    pub file_path: String,
+    pub folder_path: String,
+    pub title: String,
+    pub status: String,
+    pub due_date: Option<String>,
+    pub assignee: Option<String>,
+    pub tags: Vec<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNoteMetadataPayload {
+    pub file_path: String,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub due_date: Option<String>,
+    pub assignee: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub expected_hash: Option<String>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -209,8 +236,8 @@ impl VaultState {
             let updated_at = fs::metadata(&path)
                 .map(|m| mtime_millis(&m))
                 .unwrap_or_else(|_| now_millis());
-            let (meta, body) = meta_from_content(&rel_path, &content, hash, updated_at);
-            db::upsert_note(&mut self.conn, &meta, &body)?;
+            let (meta, body, fm) = meta_from_content(&rel_path, &content, hash, updated_at);
+            db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm)?;
         }
 
         let indexed_paths = db::all_note_paths(&self.conn)?;
@@ -241,7 +268,7 @@ impl VaultState {
             let updated_at = fs::metadata(&path)
                 .map(|m| mtime_millis(&m))
                 .unwrap_or_else(|_| now_millis());
-            let (meta, _) = meta_from_content(&rel_path, &content, hash, updated_at);
+            let (meta, _, _) = meta_from_content(&rel_path, &content, hash, updated_at);
             notes.push(meta);
         }
 
@@ -270,9 +297,9 @@ impl VaultState {
         let updated_at = fs::metadata(&target)
             .map(|m| mtime_millis(&m))
             .unwrap_or_else(|_| now_millis());
-        let (meta, body) = meta_from_content(&rel_path, &content, hash, updated_at);
+        let (meta, body, fm) = meta_from_content(&rel_path, &content, hash, updated_at);
 
-        let _ = db::upsert_note(&mut self.conn, &meta, &body);
+        let _ = db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm);
 
         Ok(NoteDocument { meta, content: body })
     }
@@ -296,7 +323,7 @@ impl VaultState {
                         .map(|m| mtime_millis(&m))
                         .unwrap_or_else(|_| now_millis());
                     let current_hash = current_hash.unwrap_or_default();
-                    let (note, _) =
+                    let (note, _, _) =
                         meta_from_content(&rel_path, &existing_content, current_hash, updated_at);
                     return Ok(SaveNoteResult {
                         note,
@@ -353,11 +380,118 @@ impl VaultState {
             content_hash: hash,
             updated_at,
         };
-        db::upsert_note(&mut self.conn, &note, &body)?;
+        db::upsert_note_with_frontmatter(&mut self.conn, &note, &body, &fm)?;
 
         Ok(SaveNoteResult {
             note,
             conflict: false,
+        })
+    }
+
+    pub fn list_note_metadata(
+        &mut self,
+        folder_path: Option<&str>,
+    ) -> Result<Vec<NoteMetadataRecord>, VaultError> {
+        self.sync_index()?;
+        Ok(db::list_note_metadata(&self.conn, folder_path)?)
+    }
+
+    pub fn list_folders(&mut self) -> Result<Vec<String>, VaultError> {
+        self.sync_index()?;
+        Ok(db::list_folders(&self.conn)?)
+    }
+
+    pub fn update_note_metadata(
+        &mut self,
+        payload: UpdateNoteMetadataPayload,
+    ) -> Result<NoteMetadataRecord, VaultError> {
+        let target = resolve_safe_path(&self.root, &payload.file_path)?;
+        let rel_path = frontmatter::relative_path(&self.root, &target);
+
+        let existing_bytes = fs::read(&target).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VaultError::NotFound(payload.file_path.clone())
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
+        let current_hash = sha256_hex(&existing_bytes);
+        if let Some(expected) = payload.expected_hash.as_deref() {
+            if current_hash != expected {
+                return Err(VaultError::Conflict(format!(
+                    "note modified externally: {}",
+                    payload.file_path
+                )));
+            }
+        }
+
+        let content = String::from_utf8(existing_bytes)
+            .map_err(|_| VaultError::InvalidUtf8(payload.file_path.clone()))?;
+        let split = Frontmatter::split(&content);
+        let mut fm = split.frontmatter.clone();
+        let id = fm
+            .linknote_id()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        fm.set_linknote_id(&id);
+
+        if let Some(title) = payload.title.as_deref() {
+            let clean = normalize_nfc(title.trim());
+            if !clean.is_empty() {
+                fm.set("title", &format!("\"{}\"", clean.replace('"', "\\\"")));
+            }
+        }
+        if let Some(status) = payload.status.as_deref() {
+            let clean = normalize_nfc(status.trim());
+            if !clean.is_empty() {
+                fm.set("status", &format!("\"{}\"", clean.replace('"', "\\\"")));
+            }
+        }
+        if let Some(due_date) = payload.due_date.as_deref() {
+            let clean = due_date.trim();
+            if clean.is_empty() {
+                fm.remove("due_date");
+            } else {
+                fm.set("due_date", &format!("\"{clean}\""));
+            }
+        }
+        if let Some(assignee) = payload.assignee.as_deref() {
+            let clean = normalize_nfc(assignee.trim());
+            if clean.is_empty() {
+                fm.remove("assignee");
+            } else {
+                fm.set("assignee", &format!("\"{}\"", clean.replace('"', "\\\"")));
+            }
+        }
+        if let Some(tags) = payload.tags.as_ref() {
+            fm.set_tags(tags);
+        }
+
+        let body = split.body.to_string();
+        let updated_content = fm.render(&body);
+        atomic_write(&target, &updated_content)?;
+
+        let new_hash = sha256_hex(updated_content.as_bytes());
+        let updated_at = now_millis();
+        let note = NoteMeta {
+            id: id.clone(),
+            file_path: rel_path.clone(),
+            title: derive_title(&fm, &rel_path, &body),
+            content_hash: new_hash,
+            updated_at,
+        };
+        db::upsert_note_with_frontmatter(&mut self.conn, &note, &body, &fm)?;
+
+        let (status, due_date, assignee, tags) = fm.metadata_props();
+        Ok(NoteMetadataRecord {
+            note_id: id,
+            file_path: rel_path.clone(),
+            folder_path: db::derive_folder_path(&rel_path),
+            title: note.title,
+            status,
+            due_date,
+            assignee,
+            tags,
+            updated_at,
         })
     }
 
@@ -377,7 +511,7 @@ fn meta_from_content(
     content: &str,
     content_hash: String,
     updated_at: i64,
-) -> (NoteMeta, String) {
+) -> (NoteMeta, String, Frontmatter) {
     let split = Frontmatter::split(content);
     let id = split
         .frontmatter
@@ -391,7 +525,7 @@ fn meta_from_content(
         content_hash,
         updated_at,
     };
-    (meta, split.body.to_string())
+    (meta, split.body.to_string(), split.frontmatter)
 }
 
 fn derive_title(fm: &Frontmatter, rel_path: &str, body: &str) -> String {
