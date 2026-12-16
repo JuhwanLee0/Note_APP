@@ -1,11 +1,40 @@
+import { open } from '@tauri-apps/plugin-dialog';
 import { ipc } from './ipc';
 import { computeBacklinks, type BacklinkWithContext } from '../features/links/wikiLinkParser';
 import type { NoteDocument, NoteMeta, SearchResult, VaultInfo } from '../types';
 
 const STORAGE_KEY = 'linknote_demo_vault_v1';
+const LAST_VAULT_KEY = 'linknote_last_vault_path';
 
-function isTauriEnv(): boolean {
+export class SaveConflictError extends Error {
+  readonly serverNote: NoteMeta;
+  constructor(serverNote: NoteMeta) {
+    super(`파일이 외부에서 변경되었습니다: ${serverNote.filePath}`);
+    this.name = 'SaveConflictError';
+    this.serverNote = serverNote;
+  }
+}
+
+export function isTauriEnv(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function getSavedVaultPath(): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    return localStorage.getItem(LAST_VAULT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSavedVaultPath(path: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(LAST_VAULT_KEY, path);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function simpleHash(input: string): string {
@@ -15,6 +44,20 @@ function simpleHash(input: string): string {
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function injectTitleFrontmatter(content: string, title: string): string {
+  const escaped = title.replace(/"/g, '\\"');
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+  if (fmMatch) {
+    const lines = fmMatch[1].split(/\r?\n/);
+    const idx = lines.findIndex((l) => /^\s*title\s*:/.test(l));
+    const titleLine = `title: "${escaped}"`;
+    if (idx >= 0) lines[idx] = titleLine;
+    else lines.push(titleLine);
+    return `---\n${lines.join('\n')}\n---\n${fmMatch[2]}`;
+  }
+  return `---\ntitle: "${escaped}"\n---\n${content}`;
 }
 
 function createSeedNotes(): NoteDocument[] {
@@ -116,9 +159,23 @@ function saveDemoNotes(notes: NoteDocument[]): void {
 export const vaultAdapter = {
   isTauri: isTauriEnv,
 
+  async pickVaultDirectory(): Promise<string | null> {
+    if (!isTauriEnv()) return null;
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: 'LinkNote Vault 폴더 선택',
+    });
+    if (typeof picked === 'string' && picked.trim().length > 0) {
+      return picked;
+    }
+    return null;
+  },
+
   async openVault(rootPath: string): Promise<{ info: VaultInfo; notes: NoteDocument[] }> {
     if (isTauriEnv()) {
       const info = await ipc.openVault(rootPath);
+      setSavedVaultPath(info.rootPath);
       const metas = await ipc.listNotes();
       const notes = await Promise.all(metas.map((m) => ipc.readNote(m.filePath)));
       return { info, notes };
@@ -135,11 +192,21 @@ export const vaultAdapter = {
     filePath: string,
     title: string,
     content: string,
-    existingId?: string
+    existingId?: string,
+    expectedHash?: string | null
   ): Promise<NoteDocument> {
     if (isTauriEnv()) {
-      const res = await ipc.saveNote({ filePath, content });
-      return { ...res.note, content };
+      const contentWithTitle = injectTitleFrontmatter(content, title);
+      const res = await ipc.saveNote({
+        filePath,
+        content: contentWithTitle,
+        expectedHash: expectedHash ?? null,
+      });
+      if (res.conflict) {
+        throw new SaveConflictError(res.note);
+      }
+      const reloaded = await ipc.readNote(res.note.filePath);
+      return reloaded;
     }
 
     const notes = loadDemoNotes();

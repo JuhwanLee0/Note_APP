@@ -18,14 +18,18 @@ import { useNoteStore } from './stores/noteStore';
 export default function App() {
   const {
     vaultPath,
+    vaultReady,
     notes,
     activeNoteId,
     templates,
     backlinks,
     isSaving,
     lastSavedAt,
+    conflictMessage,
     quickOpenVisible,
     initVault,
+    chooseVaultFolder,
+    clearConflict,
     selectNote,
     createNote,
     updateActiveContent,
@@ -105,10 +109,15 @@ export default function App() {
           </div>
         </div>
 
-        <div className="mb-2 flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 text-xs text-zinc-400">
-          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+        <button
+          type="button"
+          onClick={() => chooseVaultFolder()}
+          className="mb-2 flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 text-left text-xs text-zinc-300 hover:border-indigo-500/40 hover:bg-zinc-800"
+          title="로컬 Vault 폴더 변경"
+        >
+          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
           <span className="truncate">{vaultPath}</span>
-        </div>
+        </button>
 
         <button
           type="button"
@@ -212,6 +221,19 @@ export default function App() {
           </span>
         </div>
 
+        {conflictMessage && (
+          <div className="flex items-center justify-between border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-200">
+            <span>{conflictMessage}</span>
+            <button
+              type="button"
+              onClick={clearConflict}
+              className="rounded bg-amber-500/20 px-2 py-0.5 hover:bg-amber-500/30"
+            >
+              확인
+            </button>
+          </div>
+        )}
+
         {viewMode === 'graph' ? (
           <GraphView
             notes={notes}
@@ -254,8 +276,20 @@ export default function App() {
           <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
             <h1 className="text-xl font-semibold text-zinc-200">LinkNote</h1>
             <p className="mt-2 text-sm text-zinc-400">
-              Cmd+N 으로 새 노트를 만들거나 왼쪽에서 노트를 선택하세요.
+              {vaultReady
+                ? 'Cmd+N 으로 새 노트를 만들거나 왼쪽에서 노트를 선택하세요.'
+                : '먼저 노트북의 로컬 Vault 폴더를 선택해 주세요.'}
             </p>
+            {!vaultReady && (
+              <button
+                type="button"
+                onClick={() => chooseVaultFolder()}
+                className="mt-4 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+              >
+                <FolderOpen className="h-4 w-4" />
+                <span>Vault 폴더 선택</span>
+              </button>
+            )}
           </div>
         )}
       </main>

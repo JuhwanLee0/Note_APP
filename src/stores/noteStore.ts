@@ -6,20 +6,28 @@ import {
 } from '../features/links/wikiLinkParser';
 import { DEFAULT_TEMPLATES } from '../features/templates/defaultTemplates';
 import { renderTemplate, type NoteTemplate } from '../features/templates/templateEngine';
-import { vaultAdapter } from '../lib/vaultAdapter';
+import {
+  SaveConflictError,
+  getSavedVaultPath,
+  vaultAdapter,
+} from '../lib/vaultAdapter';
 import type { NoteDocument } from '../types';
 
 interface NoteState {
   vaultPath: string;
+  vaultReady: boolean;
   notes: NoteDocument[];
   activeNoteId: string | null;
   templates: NoteTemplate[];
   backlinks: BacklinkWithContext[];
   isSaving: boolean;
   lastSavedAt: number | null;
+  conflictMessage: string | null;
   quickOpenVisible: boolean;
 
   initVault: (rootPath?: string) => Promise<void>;
+  chooseVaultFolder: () => Promise<void>;
+  clearConflict: () => void;
   selectNote: (noteId: string) => void;
   createNote: (title?: string, initialContent?: string) => Promise<NoteDocument>;
   updateActiveContent: (content: string, title?: string) => Promise<void>;
@@ -31,25 +39,59 @@ interface NoteState {
 
 export const useNoteStore = create<NoteState>((set, get) => ({
   vaultPath: '~/Documents/LinkNote-Demo',
+  vaultReady: false,
   notes: [],
   activeNoteId: null,
   templates: DEFAULT_TEMPLATES,
   backlinks: [],
   isSaving: false,
   lastSavedAt: null,
+  conflictMessage: null,
   quickOpenVisible: false,
 
-  initVault: async (rootPath = '~/Documents/LinkNote-Demo') => {
-    const { info, notes } = await vaultAdapter.openVault(rootPath);
+  initVault: async (rootPath?: string) => {
+    if (vaultAdapter.isTauri()) {
+      const targetPath = rootPath ?? getSavedVaultPath();
+      if (!targetPath) {
+        set({ vaultPath: 'Vault 폴더를 선택하세요', vaultReady: false, notes: [], activeNoteId: null });
+        return;
+      }
+      try {
+        const { info, notes } = await vaultAdapter.openVault(targetPath);
+        const first = notes[0] ?? null;
+        set({
+          vaultPath: info.rootPath,
+          vaultReady: true,
+          notes,
+          activeNoteId: first?.id ?? null,
+          backlinks: first ? computeBacklinks(first, notes) : [],
+          conflictMessage: null,
+        });
+      } catch {
+        set({ vaultPath: 'Vault 폴더를 선택하세요', vaultReady: false, notes: [], activeNoteId: null });
+      }
+      return;
+    }
+
+    const { info, notes } = await vaultAdapter.openVault(rootPath ?? '~/Documents/LinkNote-Demo');
     const first = notes[0] ?? null;
     const backlinks = first ? computeBacklinks(first, notes) : [];
     set({
       vaultPath: info.rootPath,
+      vaultReady: true,
       notes,
       activeNoteId: first?.id ?? null,
       backlinks,
     });
   },
+
+  chooseVaultFolder: async () => {
+    const picked = await vaultAdapter.pickVaultDirectory();
+    if (!picked) return; // Cancelled: keep existing Vault intact
+    await get().initVault(picked);
+  },
+
+  clearConflict: () => set({ conflictMessage: null }),
 
   selectNote: (noteId: string) => {
     const { notes } = get();
@@ -58,6 +100,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     set({
       activeNoteId: target.id,
       backlinks: computeBacklinks(target, notes),
+      conflictMessage: null,
     });
   },
 
@@ -74,6 +117,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         activeNoteId: saved.id,
         backlinks: computeBacklinks(saved, notes),
         lastSavedAt: saved.updatedAt,
+        conflictMessage: null,
       };
     });
 
@@ -87,22 +131,36 @@ export const useNoteStore = create<NoteState>((set, get) => ({
 
     const nextTitle = title ?? current.title;
     set({ isSaving: true });
-    const saved = await vaultAdapter.saveNote(
-      current.filePath,
-      nextTitle,
-      content,
-      current.id
-    );
+    try {
+      const saved = await vaultAdapter.saveNote(
+        current.filePath,
+        nextTitle,
+        content,
+        current.id,
+        current.contentHash
+      );
 
-    set((state) => {
-      const updatedNotes = state.notes.map((n) => (n.id === saved.id ? saved : n));
-      return {
-        notes: updatedNotes,
-        isSaving: false,
-        lastSavedAt: saved.updatedAt,
-        backlinks: computeBacklinks(saved, updatedNotes),
-      };
-    });
+      set((state) => {
+        const updatedNotes = state.notes.map((n) => (n.id === saved.id ? saved : n));
+        return {
+          notes: updatedNotes,
+          isSaving: false,
+          lastSavedAt: saved.updatedAt,
+          conflictMessage: null,
+          backlinks: computeBacklinks(saved, updatedNotes),
+        };
+      });
+    } catch (err) {
+      if (err instanceof SaveConflictError) {
+        set({
+          isSaving: false,
+          conflictMessage: err.message,
+        });
+        return;
+      }
+      set({ isSaving: false });
+      throw err;
+    }
   },
 
   openOrCreateWikiLink: async (targetText: string) => {
@@ -137,7 +195,8 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       source.filePath,
       source.title,
       updatedContent,
-      source.id
+      source.id,
+      source.contentHash
     );
 
     set((state) => {
