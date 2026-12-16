@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod frontmatter;
 pub mod watcher;
 
@@ -5,6 +6,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
@@ -14,6 +16,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::db;
+use crate::ocr::worker::{OcrJob, OcrWorker};
+use crate::ocr::{default_ocr_provider, OcrProvider};
+use attachments::{AttachmentRecord, SaveAttachmentPayload};
 use frontmatter::{normalize_nfc, resolve_safe_path, Frontmatter};
 
 #[derive(Debug, Error)]
@@ -151,6 +156,8 @@ pub struct VaultState {
     root: PathBuf,
     db_path: PathBuf,
     conn: Connection,
+    ocr_provider: Arc<dyn OcrProvider>,
+    ocr_worker: OcrWorker,
 }
 
 impl VaultState {
@@ -161,6 +168,15 @@ impl VaultState {
     }
 
     pub fn open_with_data_dir(root: &Path, data_dir: &Path) -> Result<Self, VaultError> {
+        let provider = default_ocr_provider(&data_dir.join("bin"));
+        Self::open_with_ocr(root, data_dir, provider)
+    }
+
+    pub fn open_with_ocr(
+        root: &Path,
+        data_dir: &Path,
+        ocr_provider: Arc<dyn OcrProvider>,
+    ) -> Result<Self, VaultError> {
         if !root.exists() {
             return Err(VaultError::InvalidPath(format!(
                 "Vault root does not exist: {}",
@@ -188,6 +204,8 @@ impl VaultState {
             root: canonical_root,
             db_path,
             conn,
+            ocr_provider,
+            ocr_worker: OcrWorker::start(),
         };
         state.sync_index()?;
         Ok(state)
@@ -504,6 +522,31 @@ impl VaultState {
         self.sync_index()?;
         Ok(db::get_backlinks(&self.conn, note_id)?)
     }
+
+    pub fn save_attachment(
+        &mut self,
+        payload: SaveAttachmentPayload,
+    ) -> Result<AttachmentRecord, VaultError> {
+        let (record, abs_target, supports_ocr) =
+            attachments::save_attachment_to_folder(&self.root, &mut self.conn, payload)?;
+        if supports_ocr {
+            self.ocr_worker.enqueue(OcrJob {
+                attachment_id: record.id.clone(),
+                note_id: record.note_id.clone(),
+                abs_path: abs_target,
+                db_path: self.db_path.clone(),
+                provider: Arc::clone(&self.ocr_provider),
+            });
+        }
+        Ok(record)
+    }
+
+    pub fn list_attachments(
+        &self,
+        folder_path: Option<&str>,
+    ) -> Result<Vec<AttachmentRecord>, VaultError> {
+        Ok(attachments::list_attachments(&self.conn, folder_path)?)
+    }
 }
 
 fn meta_from_content(
@@ -551,7 +594,11 @@ fn derive_title(fm: &Frontmatter, rel_path: &str, body: &str) -> String {
     normalize_nfc(stem)
 }
 
-fn atomic_write(target: &Path, content: &str) -> Result<(), VaultError> {
+pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<(), VaultError> {
+    atomic_write_bytes(target, content.as_bytes())
+}
+
+pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let parent = target
         .parent()
         .ok_or_else(|| VaultError::InvalidPath(format!("invalid target: {}", target.display())))?;
@@ -569,7 +616,7 @@ fn atomic_write(target: &Path, content: &str) -> Result<(), VaultError> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(bytes)?;
         if let Ok(meta) = fs::metadata(target) {
             let _ = fs::set_permissions(&tmp_path, meta.permissions());
         }

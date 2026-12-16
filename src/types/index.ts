@@ -76,3 +76,23 @@ export interface SaveNoteResult {
   note: NoteMeta;
   conflict: boolean;
 }
+
+export interface AttachmentRecord {
+  id: string;
+  noteId: string | null;
+  relPath: string;
+  markdownLink: string;
+  folderPath: string;
+  sha256: string;
+  mimeType: string;
+  sizeBytes: number;
+  ocrStatus: 'pending' | 'processing' | 'done' | 'failed' | 'skipped';
+  ocrText: string;
+  updatedAt: number;
+}
+
+export interface SaveAttachmentPayload {
+  noteFilePath: string;
+  fileName: string;
+  bytes: number[];
+}

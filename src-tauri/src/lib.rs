@@ -1,10 +1,12 @@
 pub mod db;
+pub mod ocr;
 pub mod vault;
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, State};
+use vault::attachments::{AttachmentRecord, SaveAttachmentPayload};
 use vault::watcher::VaultWatcher;
 use vault::{
     BacklinkItem, NoteDocument, NoteMeta, NoteMetadataRecord, SaveNotePayload, SaveNoteResult,
@@ -115,6 +117,22 @@ fn update_note_metadata(
     with_vault(&state, |vault| vault.update_note_metadata(payload))
 }
 
+#[tauri::command]
+fn save_attachment(
+    payload: SaveAttachmentPayload,
+    state: State<'_, AppState>,
+) -> Result<AttachmentRecord, String> {
+    with_vault(&state, |vault| vault.save_attachment(payload))
+}
+
+#[tauri::command]
+fn list_attachments(
+    folder_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<AttachmentRecord>, String> {
+    with_vault(&state, |vault| vault.list_attachments(folder_path.as_deref()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -131,6 +149,8 @@ pub fn run() {
             list_note_metadata,
             list_folders,
             update_note_metadata,
+            save_attachment,
+            list_attachments,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -18,6 +18,7 @@ import {
   Link2,
   List,
   Minus,
+  Paperclip,
   Plus,
   Quote,
   Sparkles,
@@ -28,6 +29,7 @@ import {
   preprocessWikiLinksForEditor,
 } from './WikiLinkExtension';
 import { renderTemplate, type NoteTemplate } from '../../features/templates/templateEngine';
+import { vaultAdapter } from '../../lib/vaultAdapter';
 import type { NoteDocument } from '../../types';
 
 interface NoteEditorProps {
@@ -80,6 +82,9 @@ export function NoteEditor({
     left: number;
     selectedText: string;
   }>({ visible: false, top: 0, left: 0, selectedText: '' });
+
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Refs for latest menu state inside ProseMirror handleKeyDown
   const menuKeyHandlerRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
@@ -500,8 +505,57 @@ export function NoteEditor({
     }
   };
 
+  const handleAttachFiles = useCallback(
+    async (files: FileList | File[]) => {
+      if (!editor) return;
+      for (const file of Array.from(files)) {
+        const buffer = await file.arrayBuffer();
+        const saved = await vaultAdapter.saveAttachment(
+          note.filePath,
+          file.name,
+          new Uint8Array(buffer)
+        );
+        const isImg = saved.mimeType.startsWith('image/');
+        const snippet = isImg
+          ? `![${file.name}](${saved.markdownLink})`
+          : `[📎 ${file.name}](${saved.markdownLink})`;
+        editor.chain().focus().insertContent(`${snippet}\n`).run();
+        setAttachNotice(
+          saved.ocrStatus === 'pending'
+            ? `${file.name} 첨부됨 · 백그라운드 OCR 색인 중`
+            : `${file.name} 첨부됨 (${saved.relPath})`
+        );
+      }
+    },
+    [editor, note.filePath]
+  );
+
   return (
-    <div className="relative flex flex-1 flex-col">
+    <div
+      className="relative flex flex-1 flex-col"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          void handleAttachFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="image/*,.pdf"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void handleAttachFiles(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
       {/* Notion-style quick action bar */}
       <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-zinc-800/70 pb-2.5 text-xs text-zinc-400">
         <button
@@ -544,6 +598,18 @@ export function NoteEditor({
           <Quote className="h-3.5 w-3.5 text-amber-400" />
           <span>인용</span>
         </button>
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-900 hover:text-zinc-200"
+          title="이미지 또는 PDF 첨부 (드래그 앤 드롭 가능)"
+        >
+          <Paperclip className="h-3.5 w-3.5 text-sky-400" />
+          <span>이미지/PDF</span>
+        </button>
+        {attachNotice && (
+          <span className="ml-auto text-[11px] text-sky-300">{attachNotice}</span>
+        )}
       </div>
 
       <EditorContent editor={editor} />

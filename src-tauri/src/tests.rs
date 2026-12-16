@@ -1,8 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use uuid::Uuid;
 
+use crate::ocr::{OcrError, OcrProvider};
+use crate::vault::attachments::SaveAttachmentPayload;
 use crate::vault::{
     sha256_hex, SaveNotePayload, UpdateNoteMetadataPayload, VaultError, VaultState,
 };
@@ -482,4 +487,69 @@ fn trigram_korean_compound_search_and_metadata_caching() {
     let on_disk = fs::read_to_string(env.vault_dir.join("사역/캠퍼스.md")).unwrap();
     assert!(on_disk.contains("custom_note: keep"));
     assert!(on_disk.contains("내년 선교사역계획 초안을 정리합니다."));
+}
+
+struct MockOcrProvider {
+    text: String,
+}
+
+impl OcrProvider for MockOcrProvider {
+    fn provider_name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn extract_text(&self, _file_path: &Path) -> Result<String, OcrError> {
+        Ok(self.text.clone())
+    }
+}
+
+#[test]
+fn saves_attachments_inside_note_folder_and_indexes_background_ocr() {
+    let env = TempEnv::new();
+    let provider = Arc::new(MockOcrProvider {
+        text: "청년선교대회 안내문 2026년 12월".to_string(),
+    });
+    let mut vault = VaultState::open_with_ocr(&env.vault_dir, &env.data_dir, provider).unwrap();
+
+    save(&mut vault, "선교회/회의.md", "# 회의\n\n포스터 첨부", None);
+
+    // Path traversal via note_file_path must be rejected.
+    assert!(vault
+        .save_attachment(SaveAttachmentPayload {
+            note_file_path: "../evil.md".into(),
+            file_name: "poster.png".into(),
+            bytes: vec![1, 2, 3],
+        })
+        .is_err());
+
+    let saved = vault
+        .save_attachment(SaveAttachmentPayload {
+            note_file_path: "선교회/회의.md".into(),
+            file_name: "../../poster.png".into(),
+            bytes: b"fake-png-bytes".to_vec(),
+        })
+        .unwrap();
+
+    // Must live inside the note's folder (선교회/assets/...), NOT root assets/.
+    assert!(saved.rel_path.starts_with("선교회/assets/poster-"));
+    assert!(saved.markdown_link.starts_with("assets/poster-"));
+    assert!(env.vault_dir.join(&saved.rel_path).exists());
+    assert!(!env.vault_dir.join("assets").exists());
+
+    // Wait briefly for the background OcrWorker thread to index the OCR text.
+    let mut found_ocr = false;
+    for _ in 0..40 {
+        let list = vault.list_attachments(Some("선교회")).unwrap();
+        if list.first().map(|a| a.ocr_status.as_str()) == Some("done") {
+            found_ocr = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(found_ocr, "background OCR worker did not finish in time");
+
+    let hits = vault.search_notes("청년선교대회").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file_path, "선교회/회의.md");
+    assert!(hits[0].snippet.contains("[첨부 OCR]"));
 }

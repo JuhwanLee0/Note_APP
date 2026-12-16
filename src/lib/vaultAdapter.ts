@@ -8,6 +8,7 @@ import {
 } from '../features/database/frontmatterProps';
 import { computeBacklinks, type BacklinkWithContext } from '../features/links/wikiLinkParser';
 import type {
+  AttachmentRecord,
   NoteDocument,
   NoteMeta,
   SearchResult,
@@ -16,6 +17,7 @@ import type {
 } from '../types';
 
 const STORAGE_KEY = 'linknote_demo_vault_v2';
+const ATTACHMENTS_KEY = 'linknote_demo_attachments_v1';
 const LAST_VAULT_KEY = 'linknote_last_vault_path';
 
 export class SaveConflictError extends Error {
@@ -393,6 +395,76 @@ export const vaultAdapter = {
     }
 
     return computeBacklinks(targetNote, allNotes);
+  },
+
+  async saveAttachment(
+    noteFilePath: string,
+    fileName: string,
+    bytes: Uint8Array
+  ): Promise<AttachmentRecord> {
+    if (isTauriEnv()) {
+      return ipc.saveAttachment({
+        noteFilePath,
+        fileName,
+        bytes: Array.from(bytes),
+      });
+    }
+
+    const folderPath = deriveFolderPath(noteFilePath);
+    const hashBuffer =
+      typeof crypto !== 'undefined' && crypto.subtle
+        ? await crypto.subtle.digest('SHA-256', bytes as unknown as BufferSource)
+        : null;
+    const sha256 = hashBuffer
+      ? Array.from(new Uint8Array(hashBuffer))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('')
+      : simpleHash(fileName + bytes.byteLength).padEnd(64, '0');
+    const dot = fileName.lastIndexOf('.');
+    const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+    const ext = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : '';
+    const storedName = ext ? `${stem}-${sha256.slice(0, 8)}.${ext}` : `${stem}-${sha256.slice(0, 8)}`;
+    const relPath = folderPath ? `${folderPath}/assets/${storedName}` : `assets/${storedName}`;
+    const record: AttachmentRecord = {
+      id: `att-${sha256.slice(0, 12)}`,
+      noteId: null,
+      relPath,
+      markdownLink: `assets/${storedName}`,
+      folderPath,
+      sha256,
+      mimeType: ext === 'pdf' ? 'application/pdf' : ext ? `image/${ext}` : 'application/octet-stream',
+      sizeBytes: bytes.byteLength,
+      ocrStatus: ext === 'pdf' || ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'done' : 'skipped',
+      ocrText: '',
+      updatedAt: Date.now(),
+    };
+
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const existing: AttachmentRecord[] = JSON.parse(
+          localStorage.getItem(ATTACHMENTS_KEY) ?? '[]'
+        );
+        const filtered = existing.filter((a) => a.relPath !== record.relPath);
+        filtered.unshift(record);
+        localStorage.setItem(ATTACHMENTS_KEY, JSON.stringify(filtered));
+      } catch {
+        // ignore quota errors
+      }
+    }
+    return record;
+  },
+
+  async listAttachments(folderPath?: string | null): Promise<AttachmentRecord[]> {
+    if (isTauriEnv()) {
+      return ipc.listAttachments(folderPath);
+    }
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const all: AttachmentRecord[] = JSON.parse(localStorage.getItem(ATTACHMENTS_KEY) ?? '[]');
+      return folderPath ? all.filter((a) => a.folderPath === folderPath) : all;
+    } catch {
+      return [];
+    }
   },
 
   toMeta(doc: NoteDocument): NoteMeta {

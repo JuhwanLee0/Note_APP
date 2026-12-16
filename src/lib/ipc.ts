@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AttachmentRecord,
   BacklinkItem,
   NoteDocument,
   NoteMeta,
   NoteMetadataRecord,
+  SaveAttachmentPayload,
   SaveNotePayload,
   SaveNoteResult,
   SearchResult,
@@ -38,4 +40,12 @@ export const ipc = {
 
   updateNoteMetadata: (payload: UpdateNoteMetadataPayload) =>
     invoke<NoteMetadataRecord>('update_note_metadata', { payload }),
+
+  saveAttachment: (payload: SaveAttachmentPayload) =>
+    invoke<AttachmentRecord>('save_attachment', { payload }),
+
+  listAttachments: (folderPath?: string | null) =>
+    invoke<AttachmentRecord[]>('list_attachments', {
+      folderPath: folderPath ?? null,
+    }),
 };
