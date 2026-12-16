@@ -373,4 +373,27 @@ describe("worker routing and permission enforcement", () => {
     );
     expect(invalidSha.status).toBe(400);
   });
+
+  it("allows query token ONLY for WebSocket upgrades and rejects it for HTTP", async () => {
+    const { env, secret } = setupEnv();
+    const aliceHeaders = await authHeader("alice", secret);
+    const rawToken = aliceHeaders.Authorization.replace(/^Bearer\s+/i, "");
+
+    // Non-WebSocket HTTP request with ?token=... only must be rejected
+    const httpAttempt = await handleRequest(
+      new Request(`https://sync.test/spaces/space-a/folders?token=${encodeURIComponent(rawToken)}`),
+      env,
+    );
+    expect(httpAttempt.status).toBe(401);
+
+    // WebSocket upgrade request with ?token=... succeeds and forwards to DO
+    const wsRes = await handleRequest(
+      new Request(
+        `https://sync.test/spaces/space-a/folders/folder-a/documents/doc-ws/ws?token=${encodeURIComponent(rawToken)}`,
+        { headers: { Upgrade: "websocket" } },
+      ),
+      env,
+    );
+    expect(wsRes.status).toBe(200);
+  });
 });

@@ -3,25 +3,31 @@ import { listen } from '@tauri-apps/api/event';
 import {
   Calendar,
   CheckCircle2,
+  Cloud,
   FileEdit,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
   Kanban,
+  Lock,
   Network,
   Search,
+  Settings2,
   Sparkles,
   Table2,
+  Users,
 } from 'lucide-react';
 import { CalendarView } from './components/Database/CalendarView';
 import { KanbanView } from './components/Database/KanbanView';
 import { TableView } from './components/Database/TableView';
 import { NoteEditor } from './components/Editor/NoteEditor';
 import { GraphView } from './components/Graph/GraphView';
+import { FolderSyncModal } from './components/Modals/FolderSyncModal';
 import { QuickOpenModal } from './components/Modals/QuickOpenModal';
 import { BacklinksPanel } from './components/Sidebar/BacklinksPanel';
 import { deriveFolderPath } from './features/database/frontmatterProps';
+import { useFolderSyncStore } from './features/sync/folderSyncStore';
 import { isTauriEnv } from './lib/vaultAdapter';
 import { useNoteStore } from './stores/noteStore';
 
@@ -59,6 +65,13 @@ export default function App() {
 
   const [showTemplates, setShowTemplates] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('editor');
+  const {
+    folders: syncFolders,
+    syncStatus,
+    activeSyncFolderModal,
+    getFolderConfig,
+    openSyncModal,
+  } = useFolderSyncStore();
 
   useEffect(() => {
     initVault();
@@ -217,21 +230,43 @@ export default function App() {
                 <Folder className="h-3.5 w-3.5 shrink-0" />
                 <span>전체 노트</span>
               </button>
-              {folders.map((folder) => (
-                <button
-                  key={folder}
-                  type="button"
-                  onClick={() => setSelectedFolder(folder)}
-                  className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs ${
-                    selectedFolder === folder
-                      ? 'bg-indigo-500/20 font-medium text-indigo-200'
-                      : 'text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200'
-                  }`}
-                >
-                  <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-400/80" />
-                  <span className="truncate">{folder}</span>
-                </button>
-              ))}
+              {folders.map((folder) => {
+                const syncCfg = syncFolders[folder] ?? getFolderConfig(folder);
+                const SyncIcon =
+                  syncCfg.syncMode === 'cloud_shared'
+                    ? Users
+                    : syncCfg.syncMode === 'cloud_private'
+                    ? Cloud
+                    : Lock;
+                return (
+                  <div key={folder} className="group flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFolder(folder)}
+                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-left text-xs ${
+                        selectedFolder === folder
+                          ? 'bg-indigo-500/20 font-medium text-indigo-200'
+                          : 'text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-400/80" />
+                      <span className="truncate">{folder}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openSyncModal(folder)}
+                      className={`rounded p-1 hover:bg-zinc-800 ${
+                        syncCfg.syncMode === 'local_only'
+                          ? 'text-zinc-500 hover:text-zinc-200'
+                          : 'text-indigo-400'
+                      }`}
+                      title="폴더 동기화 설정"
+                    >
+                      <SyncIcon className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -293,10 +328,27 @@ export default function App() {
             ))}
           </div>
 
-          <span className="flex items-center gap-1.5 text-zinc-500">
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-            {isSaving ? '저장 중...' : lastSavedAt ? '로컬 저장됨' : '준비됨'}
-          </span>
+          <div className="flex items-center gap-3 text-zinc-500">
+            <button
+              type="button"
+              onClick={() => openSyncModal(selectedFolder ?? (folders[0] ?? ''))}
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:border-indigo-500/40"
+              title="폴더 동기화 및 공유 설정"
+            >
+              <Settings2 className="h-3 w-3 text-indigo-400" />
+              <span>
+                {syncStatus === 'synced'
+                  ? '실시간 동기화됨'
+                  : syncStatus === 'conflict'
+                  ? '충돌 확인 필요'
+                  : '동기화 설정'}
+              </span>
+            </button>
+            <span className="flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+              {isSaving ? '저장 중...' : lastSavedAt ? '로컬 저장됨' : '준비됨'}
+            </span>
+          </div>
         </div>
 
         {conflictMessage && (
@@ -443,6 +495,12 @@ export default function App() {
           createNote(title);
           setViewMode('editor');
         }}
+      />
+
+      <FolderSyncModal
+        folderPath={activeSyncFolderModal}
+        notes={notes}
+        onClose={() => openSyncModal(null)}
       />
     </div>
   );

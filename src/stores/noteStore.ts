@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   applyFrontmatterProps,
+  deriveFolderPath,
   type NoteMetadataRecord,
 } from '../features/database/frontmatterProps';
 import {
@@ -8,6 +9,11 @@ import {
   resolveNoteByTarget,
   type BacklinkWithContext,
 } from '../features/links/wikiLinkParser';
+import { useFolderSyncStore } from '../features/sync/folderSyncStore';
+import {
+  detectExternalDiskConflict,
+  syncManager,
+} from '../features/sync/yjsBridge';
 import { DEFAULT_TEMPLATES } from '../features/templates/defaultTemplates';
 import { renderTemplate, type NoteTemplate } from '../features/templates/templateEngine';
 import {
@@ -170,6 +176,36 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       backlinks: computeBacklinks(target, notes),
       conflictMessage: null,
     });
+
+    // If the note belongs to a synced folder and credentials are set, attach real-time Yjs WS
+    const folderPath = deriveFolderPath(target.filePath);
+    const syncStore = useFolderSyncStore.getState();
+    const cfg = syncStore.getFolderConfig(folderPath);
+    if (cfg.syncMode !== 'local_only') {
+      const session = syncManager.getOrCreateSession(target.id, target.content);
+      session.lastExportedHash = session.lastExportedHash ?? target.contentHash;
+      if (syncStore.authToken && cfg.spaceId) {
+        session.connectWebSocket({
+          serverUrl: syncStore.serverUrl,
+          spaceId: cfg.spaceId,
+          folderId: cfg.folderId ?? (folderPath || 'root'),
+          token: syncStore.authToken,
+          onStatusChange: (status) => syncStore.setSyncStatus(status),
+          onRemoteChange: (remoteContent) => {
+            if (!remoteContent || remoteContent === target.content) return;
+            void vaultAdapter
+              .saveNote(target.filePath, target.title, remoteContent, target.id)
+              .then((saved) => {
+                session.lastExportedHash = saved.contentHash;
+                set((state) => ({
+                  notes: state.notes.map((n) => (n.id === saved.id ? saved : n)),
+                  lastSavedAt: saved.updatedAt,
+                }));
+              });
+          },
+        });
+      }
+    }
   },
 
   createNote: async (
@@ -209,15 +245,52 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     if (!current) return;
 
     const nextTitle = title ?? current.title;
+    const folderPath = deriveFolderPath(current.filePath);
+    const syncStore = useFolderSyncStore.getState();
+    const isSynced = syncStore.isFolderSynced(folderPath);
+
     set({ isSaving: true });
     try {
+      let contentToWrite = content;
+      if (isSynced) {
+        // Invariant #1 (SSOT): mutate Y.Doc first, check external disk divergence
+        const session = syncManager.getOrCreateSession(current.id, current.content);
+        const conflict = detectExternalDiskConflict({
+          filePath: current.filePath,
+          diskHash: current.contentHash,
+          lastExportedHash: session.lastExportedHash,
+          diskContent: current.content,
+        });
+        if (conflict) {
+          await vaultAdapter.saveNote(
+            conflict.conflictFilePath,
+            `${current.title} (충돌 사본)`,
+            conflict.diskContent
+          );
+          syncStore.addConflict({
+            noteId: current.id,
+            filePath: current.filePath,
+            conflictFilePath: conflict.conflictFilePath,
+            diskContent: conflict.diskContent,
+            detectedAt: Date.now(),
+          });
+        }
+        session.applyLocalContent(content);
+        if (title !== undefined) session.applyLocalMetadata({ title });
+        contentToWrite = session.getContent();
+      }
+
       const saved = await vaultAdapter.saveNote(
         current.filePath,
         nextTitle,
-        content,
+        contentToWrite,
         current.id,
         current.contentHash
       );
+      if (isSynced) {
+        const session = syncManager.getOrCreateSession(current.id);
+        session.lastExportedHash = saved.contentHash;
+      }
 
       const updatedNotes = get().notes.map((n) => (n.id === saved.id ? saved : n));
       const metadataRecords = await vaultAdapter.listNoteMetadata(null, updatedNotes);
@@ -247,6 +320,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const { notes } = get();
     const target = notes.find((n) => n.id === noteId);
     if (!target) return;
+
+    const folderPath = deriveFolderPath(target.filePath);
+    const syncStore = useFolderSyncStore.getState();
+    const isSynced = syncStore.isFolderSynced(folderPath);
+    if (isSynced) {
+      const session = syncManager.getOrCreateSession(target.id, target.content);
+      session.applyLocalMetadata(patch);
+    }
 
     try {
       const updatedRecord = await vaultAdapter.updateNoteMetadata({

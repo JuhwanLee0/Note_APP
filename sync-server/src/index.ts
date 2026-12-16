@@ -66,7 +66,11 @@ export async function handleRequest(
     return json({ ok: true });
   }
 
-  const token = extractBearerToken(request.headers.get("Authorization"));
+  const isWsUpgrade =
+    request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  const token =
+    extractBearerToken(request.headers.get("Authorization")) ??
+    (isWsUpgrade ? url.searchParams.get("token")?.trim() || null : null);
   const auth = token ? await verifyToken(token, env.AUTH_SECRET) : null;
   if (!auth) {
     return json({ error: "unauthorized" }, 401, {
