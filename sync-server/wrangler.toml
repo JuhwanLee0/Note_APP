@@ -1,0 +1,27 @@
+name = "linknote-sync-server"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "YJS_ROOM"
+class_name = "YjsRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["YjsRoom"]
+
+[[r2_buckets]]
+binding = "ATTACHMENTS_BUCKET"
+bucket_name = "linknote-attachments"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "linknote-sync"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[vars]
+MAX_ATTACHMENT_BYTES = "26214400"
+
+# Set the HMAC signing secret out-of-band:
+#   wrangler secret put AUTH_SECRET
