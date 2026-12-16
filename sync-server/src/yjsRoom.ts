@@ -9,7 +9,10 @@ import {
 } from "./protocol";
 
 const SNAPSHOT_KEY = "snapshot";
+const WAL_PREFIX = "wal:";
 const PERSIST_DELAY_MS = 500;
+const MAX_PERSIST_DELAY_MS = 2000;
+const MAX_PERSIST_RETRIES = 3;
 
 interface ConnectionState {
   userId: string;
@@ -22,13 +25,16 @@ export class YjsRoom {
   private readonly doc: Y.Doc;
   private readonly ready: Promise<void>;
   private dirty = false;
+  private firstDirtyAt: number | null = null;
+  private scheduledAlarmAt: number | null = null;
+  private walSeq = 0;
+  private walKeys: string[] = [];
 
   constructor(ctx: DurableObjectState, _env: unknown) {
     this.ctx = ctx;
     this.doc = new Y.Doc();
     this.ready = ctx.blockConcurrencyWhile(async () => {
       await this.loadSnapshot();
-      this.doc.on("update", this.handleDocUpdate);
     });
   }
 
@@ -101,14 +107,37 @@ export class YjsRoom {
     }
 
     if (decoded.tag === TAG_SYNC_STEP2 || decoded.tag === TAG_UPDATE) {
+      let appliedUpdate: Uint8Array | null = null;
+      const captureUpdate = (update: Uint8Array, origin: unknown) => {
+        if (origin === ws) {
+          appliedUpdate = update;
+        }
+      };
+
+      this.doc.on("update", captureUpdate);
       try {
         Y.applyUpdate(this.doc, decoded.payload, ws);
       } catch {
+        this.doc.off("update", captureUpdate);
         try {
           ws.close(1003, "invalid update");
         } catch {
           // socket already closed
         }
+        return;
+      }
+      this.doc.off("update", captureUpdate);
+
+      if (appliedUpdate) {
+        // Issue 21 Fix: Persist update to durable WAL BEFORE broadcasting so a
+        // crash before snapshot compaction cannot lose already-broadcast edits.
+        const persisted = await this.appendWalWithRetry(appliedUpdate);
+        if (!persisted) {
+          console.error("[YjsRoom] Failed to persist WAL update after retries");
+          await this.persistSnapshotWithRetry();
+        }
+        this.broadcastUpdate(appliedUpdate, ws);
+        await this.scheduleCompaction();
       }
     }
   }
@@ -120,8 +149,8 @@ export class YjsRoom {
     _wasClean: boolean,
   ): Promise<void> {
     await this.ready;
-    if (this.dirty) {
-      await this.persistSnapshot();
+    if (this.dirty || this.walKeys.length > 0) {
+      await this.persistSnapshotWithRetry();
     }
   }
 
@@ -135,8 +164,9 @@ export class YjsRoom {
 
   async alarm(): Promise<void> {
     await this.ready;
-    if (this.dirty) {
-      await this.persistSnapshot();
+    this.scheduledAlarmAt = null;
+    if (this.dirty || this.walKeys.length > 0) {
+      await this.persistSnapshotWithRetry();
     }
   }
 
@@ -177,33 +207,131 @@ export class YjsRoom {
     const stored = await this.ctx.storage.get<Uint8Array | ArrayBuffer>(
       SNAPSHOT_KEY,
     );
-    if (!stored) return;
-    const bytes = stored instanceof Uint8Array ? stored : new Uint8Array(stored);
-    if (bytes.byteLength > 0) {
-      Y.applyUpdate(this.doc, bytes, "snapshot");
+    if (stored) {
+      const bytes = stored instanceof Uint8Array ? stored : new Uint8Array(stored);
+      if (bytes.byteLength > 0) {
+        Y.applyUpdate(this.doc, bytes, "snapshot");
+      }
+    }
+
+    // Replay any uncompacted durable WAL entries after a crash/restart
+    if (typeof this.ctx.storage.list === "function") {
+      const walMap = await this.ctx.storage.list<Uint8Array | ArrayBuffer>({
+        prefix: WAL_PREFIX,
+      });
+      const sortedKeys = [...walMap.keys()].sort();
+      for (const key of sortedKeys) {
+        const entry = walMap.get(key);
+        if (!entry) continue;
+        const bytes = entry instanceof Uint8Array ? entry : new Uint8Array(entry);
+        if (bytes.byteLength > 0) {
+          Y.applyUpdate(this.doc, bytes, "wal");
+        }
+        this.walKeys.push(key);
+        const seqNum = Number(key.slice(WAL_PREFIX.length));
+        if (Number.isFinite(seqNum) && seqNum >= this.walSeq) {
+          this.walSeq = seqNum + 1;
+        }
+      }
+      if (this.walKeys.length > 0) {
+        this.dirty = true;
+      }
     }
   }
 
-  private handleDocUpdate = (update: Uint8Array, origin: unknown): void => {
-    this.markDirty();
+  private broadcastUpdate(update: Uint8Array, origin: WebSocket): void {
     const message = encodeMessage(TAG_UPDATE, update);
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === origin) continue;
       this.safeSend(ws, message);
     }
-  };
-
-  private markDirty(): void {
-    this.dirty = true;
-    void this.ctx.storage
-      .setAlarm(Date.now() + PERSIST_DELAY_MS)
-      .catch(() => undefined);
   }
 
-  private async persistSnapshot(): Promise<void> {
+  private async appendWalWithRetry(update: Uint8Array): Promise<boolean> {
+    const key = `${WAL_PREFIX}${String(this.walSeq).padStart(12, "0")}`;
+    this.walSeq += 1;
+    const copy = new Uint8Array(update);
+
+    for (let attempt = 1; attempt <= MAX_PERSIST_RETRIES; attempt += 1) {
+      try {
+        await this.ctx.storage.put(key, copy);
+        this.walKeys.push(key);
+        return true;
+      } catch (err) {
+        console.error(
+          `[YjsRoom] WAL put failed (key=${key}, attempt=${attempt}/${MAX_PERSIST_RETRIES}):`,
+          err,
+        );
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Issue 21 Fix: Enforces MAX_PERSIST_DELAY_MS (2s maxWait) so continuous edits
+   * cannot push snapshot compaction back indefinitely. Falls back to immediate
+   * compaction if alarm scheduling fails.
+   */
+  private async scheduleCompaction(): Promise<void> {
+    const now = Date.now();
+    this.dirty = true;
+    if (this.firstDirtyAt === null) {
+      this.firstDirtyAt = now;
+    }
+
+    const maxDeadline = this.firstDirtyAt + MAX_PERSIST_DELAY_MS;
+    if (now >= maxDeadline) {
+      await this.persistSnapshotWithRetry();
+      return;
+    }
+
+    const desiredAt = Math.min(now + PERSIST_DELAY_MS, maxDeadline);
+    if (this.scheduledAlarmAt !== null && desiredAt <= this.scheduledAlarmAt) {
+      return;
+    }
+
+    try {
+      await this.ctx.storage.setAlarm(desiredAt);
+      this.scheduledAlarmAt = desiredAt;
+    } catch (err) {
+      console.error("[YjsRoom] setAlarm failed; falling back to immediate snapshot:", err);
+      await this.persistSnapshotWithRetry();
+    }
+  }
+
+  private async persistSnapshotWithRetry(): Promise<boolean> {
     const snapshot = Y.encodeStateAsUpdate(this.doc);
-    await this.ctx.storage.put(SNAPSHOT_KEY, snapshot);
+    let saved = false;
+    for (let attempt = 1; attempt <= MAX_PERSIST_RETRIES; attempt += 1) {
+      try {
+        await this.ctx.storage.put(SNAPSHOT_KEY, snapshot);
+        saved = true;
+        break;
+      } catch (err) {
+        console.error(
+          `[YjsRoom] Snapshot persist failed (attempt=${attempt}/${MAX_PERSIST_RETRIES}):`,
+          err,
+        );
+      }
+    }
+
+    if (!saved) {
+      return false;
+    }
+
+    const keysToCompact = this.walKeys.splice(0, this.walKeys.length);
+    if (keysToCompact.length > 0 && typeof this.ctx.storage.delete === "function") {
+      try {
+        await this.ctx.storage.delete(keysToCompact);
+      } catch (err) {
+        console.error("[YjsRoom] Failed to delete compacted WAL keys:", err);
+      }
+    }
+
     this.dirty = false;
+    this.firstDirtyAt = null;
+    this.scheduledAlarmAt = null;
+    return true;
   }
 
   private getConnectionState(ws: WebSocket): ConnectionState | null {

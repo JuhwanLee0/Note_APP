@@ -52,19 +52,50 @@ export function normalizeTitleKey(value: string): string {
   return value.normalize('NFC').trim().toLowerCase();
 }
 
+export interface NoteLookupIndex<T extends Pick<NoteDocument, 'id' | 'title' | 'filePath'>> {
+  byTitle: Map<string, T>;
+  byPath: Map<string, T>;
+  byBasename: Map<string, T>;
+}
+
+/**
+ * Builds O(1) Map lookup indexes for note titles, relative paths (without .md), and basenames.
+ */
+export function createNoteLookupIndex<
+  T extends Pick<NoteDocument, 'id' | 'title' | 'filePath'>
+>(notes: T[]): NoteLookupIndex<T> {
+  const byTitle = new Map<string, T>();
+  const byPath = new Map<string, T>();
+  const byBasename = new Map<string, T>();
+  for (const note of notes) {
+    const titleKey = normalizeTitleKey(note.title);
+    if (!byTitle.has(titleKey)) byTitle.set(titleKey, note);
+    const pathNoExt = note.filePath.replace(/\.md$/i, '');
+    const pathKey = normalizeTitleKey(pathNoExt);
+    if (!byPath.has(pathKey)) byPath.set(pathKey, note);
+    const slashIdx = pathNoExt.lastIndexOf('/');
+    const baseKey = normalizeTitleKey(slashIdx >= 0 ? pathNoExt.slice(slashIdx + 1) : pathNoExt);
+    if (!byBasename.has(baseKey)) byBasename.set(baseKey, note);
+  }
+  return { byTitle, byPath, byBasename };
+}
+
+export function resolveNoteFromIndex<
+  T extends Pick<NoteDocument, 'id' | 'title' | 'filePath'>
+>(index: NoteLookupIndex<T>, targetText: string): T | undefined {
+  const normalizedTarget = normalizeTitleKey(targetText.replace(/\.md$/i, ''));
+  return (
+    index.byTitle.get(normalizedTarget) ??
+    index.byPath.get(normalizedTarget) ??
+    index.byBasename.get(normalizedTarget)
+  );
+}
+
 export function resolveNoteByTarget(
   notes: Pick<NoteDocument, 'id' | 'title' | 'filePath'>[],
   targetText: string
 ): Pick<NoteDocument, 'id' | 'title' | 'filePath'> | undefined {
-  const normalizedTarget = normalizeTitleKey(targetText);
-  // Match exact title first, then filePath suffix (e.g. folder/Title)
-  return (
-    notes.find((n) => normalizeTitleKey(n.title) === normalizedTarget) ??
-    notes.find((n) => {
-      const noExt = n.filePath.replace(/\.md$/i, '');
-      return normalizeTitleKey(noExt) === normalizedTarget;
-    })
-  );
+  return resolveNoteFromIndex(createNoteLookupIndex(notes), targetText);
 }
 
 function buildSnippet(content: string, position: number, length: number): string {

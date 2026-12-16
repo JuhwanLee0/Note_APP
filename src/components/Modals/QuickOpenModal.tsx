@@ -3,6 +3,9 @@ import { FilePlus2, FileText, Search, X } from 'lucide-react';
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import type { NoteDocument, SearchResult } from '../../types';
 
+const PAGE_SIZE = 20;
+const DEBOUNCE_MS = 150;
+
 interface QuickOpenModalProps {
   open: boolean;
   notes: NoteDocument[];
@@ -20,12 +23,15 @@ export function QuickOpenModal({
 }: QuickOpenModalProps) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
+  const [hasMore, setHasMore] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
     if (open) {
       setQuery('');
+      setHasMore(false);
       setSelectedIndex(0);
       window.setTimeout(() => inputRef.current?.focus(), 20);
     }
@@ -33,34 +39,51 @@ export function QuickOpenModal({
 
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
+    const reqId = ++requestIdRef.current;
 
-    const run = async () => {
-      if (!query.trim()) {
-        setResults(
-          notes.slice(0, 8).map((n) => ({
-            noteId: n.id,
-            title: n.title,
-            filePath: n.filePath,
-            snippet: n.content.slice(0, 72).replace(/\s+/g, ' '),
-            rank: 1,
-          }))
-        );
-        return;
-      }
+    if (!query.trim()) {
+      setResults(
+        notes.slice(0, 8).map((n) => ({
+          noteId: n.id,
+          title: n.title,
+          filePath: n.filePath,
+          snippet: n.content.slice(0, 72).replace(/\s+/g, ' '),
+          rank: 1,
+        }))
+      );
+      setHasMore(false);
+      setSelectedIndex(0);
+      return;
+    }
 
-      const found = await vaultAdapter.searchNotes(query, notes);
-      if (!cancelled) {
-        setResults(found);
-        setSelectedIndex(0);
-      }
-    };
+    const timer = window.setTimeout(() => {
+      void vaultAdapter
+        .searchNotes(query, notes, { limit: PAGE_SIZE + 1, offset: 0 })
+        .then((found) => {
+          if (requestIdRef.current !== reqId) return;
+          setHasMore(found.length > PAGE_SIZE);
+          setResults(found.slice(0, PAGE_SIZE));
+          setSelectedIndex(0);
+        });
+    }, DEBOUNCE_MS);
 
-    run();
     return () => {
-      cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [open, query, notes]);
+
+  const loadMore = async () => {
+    if (!query.trim() || !hasMore) return;
+    const reqId = requestIdRef.current;
+    const nextOffset = results.length;
+    const found = await vaultAdapter.searchNotes(query, notes, {
+      limit: PAGE_SIZE + 1,
+      offset: nextOffset,
+    });
+    if (requestIdRef.current !== reqId) return;
+    setHasMore(found.length > PAGE_SIZE);
+    setResults((prev) => [...prev, ...found.slice(0, PAGE_SIZE)]);
+  };
 
   if (!open) return null;
 
@@ -135,6 +158,16 @@ export function QuickOpenModal({
               <span className="shrink-0 text-[11px] text-zinc-500">{item.filePath}</span>
             </button>
           ))}
+
+          {hasMore && (
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              className="mt-1 w-full rounded-lg border border-zinc-800 py-1.5 text-center text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              더 보기
+            </button>
+          )}
 
           {query.trim() && (
             <button

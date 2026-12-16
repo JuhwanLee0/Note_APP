@@ -314,6 +314,23 @@ export class FakeDurableObjectState {
     put: async (key: string, value: unknown) => {
       this.storageMap.set(key, value);
     },
+    delete: async (keys: string | string[]) => {
+      if (Array.isArray(keys)) {
+        let deleted = 0;
+        for (const k of keys) {
+          if (this.storageMap.delete(k)) deleted += 1;
+        }
+        return deleted;
+      }
+      return this.storageMap.delete(keys);
+    },
+    list: async (options?: { prefix?: string }) => {
+      const prefix = options?.prefix ?? "";
+      const entries = [...this.storageMap.entries()]
+        .filter(([k]) => k.startsWith(prefix))
+        .sort(([a], [b]) => a.localeCompare(b));
+      return new Map(entries);
+    },
     setAlarm: async (scheduledTime: number) => {
       this.alarmAt = scheduledTime;
     },

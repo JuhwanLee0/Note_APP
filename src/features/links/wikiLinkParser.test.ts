@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeBacklinks,
+  createNoteLookupIndex,
   extractWikiLinks,
   findUnlinkedMentions,
   resolveNoteByTarget,
+  resolveNoteFromIndex,
   rewriteWikiLinks,
 } from './wikiLinkParser';
 import type { NoteDocument } from '../../types';
@@ -98,5 +100,33 @@ describe('wikiLinkParser', () => {
     expect(res.content).toBe(
       '참고 [[새 회의록]] 그리고 [[새 회의록|요약본]] 그리고 [[다른 노트]]'
     );
+  });
+
+  it('[Medium 16] resolves targets in O(1) via Map lookup index by title, path, and basename', () => {
+    const notes: NoteDocument[] = [
+      {
+        id: 'n1',
+        filePath: '사역/전도팀 사역 계획.md',
+        title: '전도팀 사역 계획',
+        content: '본문',
+        contentHash: 'a',
+        updatedAt: 1,
+      },
+      {
+        id: 'n2',
+        filePath: '기도/Weekly Prayer.md',
+        title: '주간 기도제목',
+        content: '본문',
+        contentHash: 'b',
+        updatedAt: 2,
+      },
+    ];
+
+    const index = createNoteLookupIndex(notes);
+    expect(resolveNoteFromIndex(index, '전도팀 사역 계획')?.id).toBe('n1');
+    expect(resolveNoteFromIndex(index, '사역/전도팀 사역 계획')?.id).toBe('n1');
+    expect(resolveNoteFromIndex(index, '사역/전도팀 사역 계획.md')?.id).toBe('n1');
+    expect(resolveNoteFromIndex(index, 'weekly prayer')?.id).toBe('n2');
+    expect(resolveNoteFromIndex(index, '존재하지 않는 노트')).toBeUndefined();
   });
 });

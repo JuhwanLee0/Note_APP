@@ -501,12 +501,18 @@ export const vaultAdapter = {
     return toNoteDocument(updated);
   },
 
-  async searchNotes(query: string, notesSnapshot?: NoteDocument[]): Promise<SearchResult[]> {
+  async searchNotes(
+    query: string,
+    notesSnapshot?: NoteDocument[],
+    options?: { limit?: number; offset?: number }
+  ): Promise<SearchResult[]> {
     const q = query.normalize('NFC').trim().toLowerCase();
-    if (!q) return [];
+    const limit = options?.limit ?? 30;
+    const offset = options?.offset ?? 0;
+    if (!q || limit <= 0) return [];
 
     if (isTauriEnv()) {
-      return ipc.searchNotes(query);
+      return ipc.searchNotes(query, limit, offset);
     }
 
     const notes = notesSnapshot ?? loadDemoStoredNotes(activeDemoVaultId).map(toNoteDocument);
@@ -538,7 +544,9 @@ export const vaultAdapter = {
       }
     }
 
-    return results.sort((a, b) => b.rank - a.rank);
+    return results
+      .sort((a, b) => b.rank - a.rank)
+      .slice(offset, offset + limit);
   },
 
   async getBacklinks(

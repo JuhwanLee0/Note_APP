@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  createNoteLookupIndex,
   extractWikiLinks,
   normalizeTitleKey,
-  resolveNoteByTarget,
+  resolveNoteFromIndex,
 } from '../../features/links/wikiLinkParser';
 import type { NoteDocument } from '../../types';
 
@@ -13,7 +14,7 @@ interface GraphViewProps {
   onCreateNoteFromGhost: (title: string) => void;
 }
 
-interface GraphNode {
+export interface GraphNode {
   id: string;
   label: string;
   isGhost: boolean;
@@ -29,6 +30,131 @@ interface GraphEdge {
   target: string;
 }
 
+interface QuadCell {
+  cx: number;
+  cy: number;
+  halfSize: number;
+  mass: number;
+  comX: number;
+  comY: number;
+  body: GraphNode | null;
+  children: [QuadCell | null, QuadCell | null, QuadCell | null, QuadCell | null] | null;
+}
+
+const BARNES_HUT_THETA = 0.75;
+const ALPHA_DECAY = 0.985;
+const ALPHA_MIN = 0.01;
+const MAX_QUAD_DEPTH = 16;
+
+function createQuadCell(cx: number, cy: number, halfSize: number): QuadCell {
+  return {
+    cx,
+    cy,
+    halfSize,
+    mass: 0,
+    comX: 0,
+    comY: 0,
+    body: null,
+    children: null,
+  };
+}
+
+function quadrantIndex(cell: QuadCell, x: number, y: number): 0 | 1 | 2 | 3 {
+  const east = x >= cell.cx ? 1 : 0;
+  const south = y >= cell.cy ? 2 : 0;
+  return (east + south) as 0 | 1 | 2 | 3;
+}
+
+function insertQuadBody(cell: QuadCell, node: GraphNode, depth: number): void {
+  const prevMass = cell.mass;
+  const nextMass = prevMass + 1;
+  cell.comX = (cell.comX * prevMass + node.x) / nextMass;
+  cell.comY = (cell.comY * prevMass + node.y) / nextMass;
+  cell.mass = nextMass;
+
+  if (prevMass === 0) {
+    cell.body = node;
+    return;
+  }
+
+  if (depth >= MAX_QUAD_DEPTH) {
+    // Coincident nodes capped at max depth share center of mass
+    cell.body = null;
+    return;
+  }
+
+  if (!cell.children) {
+    cell.children = [null, null, null, null];
+    const existing = cell.body;
+    cell.body = null;
+    if (existing) {
+      insertIntoChild(cell, existing, depth + 1);
+    }
+  }
+  insertIntoChild(cell, node, depth + 1);
+}
+
+function insertIntoChild(cell: QuadCell, node: GraphNode, nextDepth: number): void {
+  const idx = quadrantIndex(cell, node.x, node.y);
+  const childHalf = cell.halfSize * 0.5;
+  const offsetX = idx === 1 || idx === 3 ? childHalf : -childHalf;
+  const offsetY = idx === 2 || idx === 3 ? childHalf : -childHalf;
+
+  let child = cell.children![idx];
+  if (!child) {
+    child = createQuadCell(cell.cx + offsetX, cell.cy + offsetY, childHalf);
+    cell.children![idx] = child;
+  }
+  insertQuadBody(child, node, nextDepth);
+}
+
+export function buildBarnesHutTree(nodes: GraphNode[]): QuadCell | null {
+  if (nodes.length === 0) return null;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    if (n.x < minX) minX = n.x;
+    if (n.x > maxX) maxX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.y > maxY) maxY = n.y;
+  }
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const halfSize = Math.max(10, Math.max(maxX - minX, maxY - minY) * 0.5 + 1);
+  const root = createQuadCell(cx, cy, halfSize);
+  for (const n of nodes) {
+    insertQuadBody(root, n, 0);
+  }
+  return root;
+}
+
+function applyBarnesHutForce(
+  cell: QuadCell,
+  node: GraphNode,
+  alpha: number
+): void {
+  if (cell.mass === 0 || cell.body === node) return;
+
+  const dx = cell.comX - node.x;
+  const dy = cell.comY - node.y;
+  const distSq = Math.max(120, dx * dx + dy * dy);
+  const dist = Math.sqrt(distSq);
+  const width = cell.halfSize * 2;
+
+  if (!cell.children || width / dist < BARNES_HUT_THETA) {
+    const force = ((950 * cell.mass) / distSq) * alpha;
+    node.vx -= (dx / dist) * force;
+    node.vy -= (dy / dist) * force;
+    return;
+  }
+
+  for (const child of cell.children) {
+    if (child) applyBarnesHutForce(child, node, alpha);
+  }
+}
+
 export function GraphView({
   notes,
   activeNoteId,
@@ -37,6 +163,12 @@ export function GraphView({
 }: GraphViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const hoveredIdRef = useRef<string | null>(null);
+  hoveredIdRef.current = hoveredId;
+
+  const activeNoteIdRef = useRef<string | null>(activeNoteId);
+  activeNoteIdRef.current = activeNoteId;
+
   const dragRef = useRef<{
     nodeId: string | null;
     panning: boolean;
@@ -46,10 +178,15 @@ export function GraphView({
   }>({ nodeId: null, panning: false, lastX: 0, lastY: 0, moved: false });
 
   const cameraRef = useRef({ x: 0, y: 0, zoom: 1 });
+  const alphaRef = useRef(1.0);
+  const rafIdRef = useRef(0);
+  const scheduleRenderRef = useRef<(reheatAlpha?: number) => void>(() => {});
 
   const { initialNodes, edges } = useMemo(() => {
     const nodeMap = new Map<string, GraphNode>();
     const edgeList: GraphEdge[] = [];
+    // Issue 16 Fix: O(1) Map lookup instead of O(N) linear scan per link
+    const lookupIndex = createNoteLookupIndex(notes);
 
     notes.forEach((n, idx) => {
       const angle = (idx / Math.max(1, notes.length)) * Math.PI * 2;
@@ -70,7 +207,7 @@ export function GraphView({
       const links = extractWikiLinks(note.content);
       const seenTargets = new Set<string>();
       for (const link of links) {
-        const resolved = resolveNoteByTarget(notes, link.targetText);
+        const resolved = resolveNoteFromIndex(lookupIndex, link.targetText);
         const targetId = resolved
           ? resolved.id
           : `ghost:${normalizeTitleKey(link.targetText)}`;
@@ -106,9 +243,24 @@ export function GraphView({
   }, [notes]);
 
   const nodesRef = useRef<GraphNode[]>([]);
+  const nodeByIdRef = useRef<Map<string, GraphNode>>(new Map());
+  const edgesRef = useRef<GraphEdge[]>(edges);
+  edgesRef.current = edges;
+
   useEffect(() => {
-    nodesRef.current = initialNodes.map((n) => ({ ...n }));
+    const cloned = initialNodes.map((n) => ({ ...n }));
+    nodesRef.current = cloned;
+    nodeByIdRef.current = new Map(cloned.map((n) => [n.id, n]));
+    scheduleRenderRef.current(1.0);
   }, [initialNodes]);
+
+  const requestWake = useCallback((reheatAlpha?: number) => {
+    scheduleRenderRef.current(reheatAlpha);
+  }, []);
+
+  useEffect(() => {
+    requestWake();
+  }, [activeNoteId, hoveredId, requestWake]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -116,44 +268,23 @@ export function GraphView({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let rafId = 0;
-
-    const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-    };
-    resize();
-    window.addEventListener('resize', resize);
-
     const stepSimulation = () => {
       const nodes = nodesRef.current;
-      const nodeById = new Map(nodes.map((n) => [n.id, n]));
+      const nodeById = nodeByIdRef.current;
+      const alpha = alphaRef.current;
+      if (alpha < ALPHA_MIN && !dragRef.current.nodeId) return;
 
-      // Repulsion + gentle center gravity
-      for (let i = 0; i < nodes.length; i += 1) {
-        const a = nodes[i];
-        a.vx += -a.x * 0.0025;
-        a.vy += -a.y * 0.0025;
-
-        for (let j = i + 1; j < nodes.length; j += 1) {
-          const b = nodes[j];
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const distSq = Math.max(120, dx * dx + dy * dy);
-          const force = 950 / distSq;
-          const fx = (dx / Math.sqrt(distSq)) * force;
-          const fy = (dy / Math.sqrt(distSq)) * force;
-          a.vx -= fx;
-          a.vy -= fy;
-          b.vx += fx;
-          b.vy += fy;
+      const tree = buildBarnesHutTree(nodes);
+      for (const node of nodes) {
+        node.vx += -node.x * 0.0025 * alpha;
+        node.vy += -node.y * 0.0025 * alpha;
+        if (tree) {
+          applyBarnesHutForce(tree, node, alpha);
         }
       }
 
       // Spring attraction along edges
-      for (const edge of edges) {
+      for (const edge of edgesRef.current) {
         const s = nodeById.get(edge.source);
         const t = nodeById.get(edge.target);
         if (!s || !t) continue;
@@ -161,7 +292,7 @@ export function GraphView({
         const dy = t.y - s.y;
         const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
         const targetDist = 115;
-        const pull = (dist - targetDist) * 0.015;
+        const pull = (dist - targetDist) * 0.015 * alpha;
         const fx = (dx / dist) * pull;
         const fy = (dy / dist) * pull;
         s.vx += fx;
@@ -176,15 +307,23 @@ export function GraphView({
           n.vy = 0;
           continue;
         }
-        n.vx *= 0.86;
-        n.vy *= 0.86;
+        n.vx *= 0.84;
+        n.vy *= 0.84;
         n.x += n.vx;
         n.y += n.vy;
       }
+
+      if (dragRef.current.nodeId) {
+        alphaRef.current = Math.max(alphaRef.current, 0.35);
+      } else {
+        alphaRef.current *= ALPHA_DECAY;
+      }
     };
 
-    const draw = () => {
+    const drawFrame = () => {
+      rafIdRef.current = 0;
       stepSimulation();
+
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.width / dpr;
       const h = canvas.height / dpr;
@@ -198,20 +337,20 @@ export function GraphView({
       ctx.scale(cam.zoom, cam.zoom);
 
       const nodes = nodesRef.current;
-      const nodeById = new Map(nodes.map((n) => [n.id, n]));
-      const focusId = hoveredId ?? activeNoteId;
+      const nodeById = nodeByIdRef.current;
+      const focusId = hoveredIdRef.current ?? activeNoteIdRef.current;
 
       const connectedToFocus = new Set<string>();
       if (focusId) {
         connectedToFocus.add(focusId);
-        for (const e of edges) {
+        for (const e of edgesRef.current) {
           if (e.source === focusId) connectedToFocus.add(e.target);
           if (e.target === focusId) connectedToFocus.add(e.source);
         }
       }
 
       // Draw edges
-      for (const edge of edges) {
+      for (const edge of edgesRef.current) {
         const s = nodeById.get(edge.source);
         const t = nodeById.get(edge.target);
         if (!s || !t) continue;
@@ -230,8 +369,8 @@ export function GraphView({
       // Draw nodes
       for (const node of nodes) {
         const radius = Math.min(14, 6 + node.degree * 1.4);
-        const isActive = node.id === activeNoteId;
-        const isHovered = node.id === hoveredId;
+        const isActive = node.id === activeNoteIdRef.current;
+        const isHovered = node.id === hoveredIdRef.current;
         const dimmed = focusId ? !connectedToFocus.has(node.id) : false;
 
         ctx.beginPath();
@@ -254,7 +393,6 @@ export function GraphView({
           ctx.fill();
         }
 
-        // Label
         ctx.font = `${isActive || isHovered ? '600 ' : ''}12px system-ui, -apple-system, sans-serif`;
         ctx.textAlign = 'center';
         ctx.fillStyle = dimmed
@@ -266,15 +404,42 @@ export function GraphView({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
+
+      // Issue 16 Fix: Stop requestAnimationFrame once alpha settles below threshold
+      if (alphaRef.current >= ALPHA_MIN || dragRef.current.nodeId !== null) {
+        rafIdRef.current = requestAnimationFrame(drawFrame);
+      }
     };
 
-    rafId = requestAnimationFrame(draw);
+    const scheduleRender = (reheatAlpha?: number) => {
+      if (reheatAlpha !== undefined) {
+        alphaRef.current = Math.max(alphaRef.current, reheatAlpha);
+      }
+      if (rafIdRef.current === 0) {
+        rafIdRef.current = requestAnimationFrame(drawFrame);
+      }
+    };
+    scheduleRenderRef.current = scheduleRender;
+
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      scheduleRender();
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    scheduleRender(1.0);
+
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafIdRef.current !== 0) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
       window.removeEventListener('resize', resize);
     };
-  }, [edges, activeNoteId, hoveredId]);
+  }, []);
 
   const toWorld = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -301,9 +466,9 @@ export function GraphView({
   return (
     <div className="relative flex-1 overflow-hidden bg-zinc-950">
       <div className="pointer-events-none absolute left-6 top-5 z-10 rounded-lg border border-zinc-800/80 bg-zinc-900/80 px-3 py-2 text-xs text-zinc-300 backdrop-blur">
-        <div className="font-medium text-zinc-100">그래프 뷰 (Obsidian 스타일)</div>
+        <div className="font-medium text-zinc-100">그래프 뷰 (Barnes–Hut 최적화)</div>
         <div className="mt-0.5 text-[11px] text-zinc-400">
-          노드 클릭: 노트 열기 · 드래그: 이동 · 휠: 확대/축소 · 점선: 미생성 링크
+          노드 클릭: 노트 열기 · 드래그: 이동 · 휠: 확대/축소 · 안정화 시 CPU 0% 자동 정지
         </div>
       </div>
 
@@ -320,6 +485,7 @@ export function GraphView({
             lastY: e.clientY,
             moved: false,
           };
+          if (hit) requestWake(0.4);
         }}
         onMouseMove={(e) => {
           const d = dragRef.current;
@@ -331,27 +497,32 @@ export function GraphView({
 
           if (d.nodeId) {
             const w = toWorld(e.clientX, e.clientY);
-            const node = nodesRef.current.find((n) => n.id === d.nodeId);
+            const node = nodeByIdRef.current.get(d.nodeId);
             if (node) {
               node.x = w.x;
               node.y = w.y;
             }
+            requestWake(0.35);
             return;
           }
           if (d.panning) {
             cameraRef.current.x += dx;
             cameraRef.current.y += dy;
+            requestWake();
             return;
           }
 
           const w = toWorld(e.clientX, e.clientY);
           const hit = findNodeAt(w.x, w.y);
-          setHoveredId(hit?.id ?? null);
+          const nextHover = hit?.id ?? null;
+          if (nextHover !== hoveredIdRef.current) {
+            setHoveredId(nextHover);
+          }
         }}
         onMouseUp={() => {
           const d = dragRef.current;
           if (d.nodeId && !d.moved) {
-            const node = nodesRef.current.find((n) => n.id === d.nodeId);
+            const node = nodeByIdRef.current.get(d.nodeId);
             if (node) {
               if (node.isGhost) onCreateNoteFromGhost(node.label);
               else onSelectNote(node.id);
@@ -364,6 +535,7 @@ export function GraphView({
           e.preventDefault();
           const factor = e.deltaY < 0 ? 1.08 : 0.92;
           cameraRef.current.zoom = Math.min(2.5, Math.max(0.4, cameraRef.current.zoom * factor));
+          requestWake();
         }}
       />
     </div>

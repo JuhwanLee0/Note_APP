@@ -96,8 +96,15 @@ fn save_note(
 }
 
 #[tauri::command]
-fn search_notes(query: String, state: State<'_, AppState>) -> Result<Vec<SearchResult>, String> {
-    with_vault(&state, |vault| vault.search_notes(&query))
+fn search_notes(
+    query: String,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<SearchResult>, String> {
+    with_vault(&state, |vault| {
+        vault.search_notes_paginated(&query, limit.unwrap_or(30), offset.unwrap_or(0))
+    })
 }
 
 #[tauri::command]

@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::ocr::{OcrError, OcrProvider};
 use crate::vault::attachments::SaveAttachmentPayload;
 use crate::vault::{
-    sha256_hex, CreateNotePayload, SaveNotePayload, SaveYjsStatePayload, UpdateNoteMetadataPayload,
-    VaultError, VaultState,
+    sha256_hex, CreateNotePayload, NullablePatch, SaveNotePayload, SaveYjsStatePayload,
+    UpdateNoteMetadataPayload, VaultError, VaultState,
 };
 
 struct TempEnv {
@@ -408,12 +408,14 @@ fn incremental_reindex_rebuilds_after_external_changes_deletes_and_db_loss() {
     save(&mut vault, "remove.md", "# Remove\n\n사라질 노트", None);
     assert_eq!(vault.list_notes().unwrap().len(), 2);
 
-    // External edit is picked up incrementally.
+    // External edit is picked up incrementally once sync_index() runs (search_notes no longer full-scans).
     fs::write(env.vault_dir.join("keep.md"), "# Keep\n\n새로운 말씀").unwrap();
+    vault.sync_index().unwrap();
     assert!(vault.search_notes("새로운").unwrap().iter().any(|r| r.file_path == "keep.md"));
 
-    // External deletion removes the note and its index rows.
+    // External deletion removes the note and its index rows after incremental sync.
     fs::remove_file(env.vault_dir.join("remove.md")).unwrap();
+    vault.sync_index().unwrap();
     assert_eq!(vault.search_notes("사라질").unwrap().len(), 0);
     assert_eq!(vault.list_notes().unwrap().len(), 1);
 
@@ -490,8 +492,8 @@ fn trigram_korean_compound_search_and_metadata_caching() {
             file_path: "사역/캠퍼스.md".into(),
             title: None,
             status: Some("완료".into()),
-            due_date: Some("2026-12-25".into()),
-            assignee: Some("이리더".into()),
+            due_date: NullablePatch::Set("2026-12-25".into()),
+            assignee: NullablePatch::Set("이리더".into()),
             tags: Some(vec!["완료".into(), "사역".into()]),
             expected_hash: None,
         })
@@ -764,4 +766,87 @@ fn rejects_stale_vault_id_writes_and_persists_yjs_binary_state() {
         loaded_yjs.last_exported_hash.as_deref(),
         Some(doc_a.meta.content_hash.as_str())
     );
+}
+
+#[test]
+fn medium_15_search_does_not_rescan_disk_and_supports_pagination() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    for i in 1..=5 {
+        save(
+            &mut vault,
+            &format!("노트{i}.md"),
+            &format!("# 노트 {i}\n\n선교사역 회의 자료 {i}"),
+            None,
+        );
+    }
+
+    // Write a new file directly on disk WITHOUT calling sync_index().
+    // search_notes must query SQLite only and NOT re-scan the filesystem.
+    fs::write(
+        env.vault_dir.join("unindexed.md"),
+        "# 미색인\n\n선교사역 미색인키워드",
+    )
+    .unwrap();
+    assert!(vault.search_notes("미색인키워드").unwrap().is_empty());
+
+    // After explicit sync_index(), it becomes searchable.
+    vault.sync_index().unwrap();
+    assert_eq!(vault.search_notes("미색인키워드").unwrap().len(), 1);
+
+    // Paginated search respects limit & offset.
+    let page1 = vault.search_notes_paginated("선교사역", 2, 0).unwrap();
+    let page2 = vault.search_notes_paginated("선교사역", 2, 2).unwrap();
+    let page3 = vault.search_notes_paginated("선교사역", 2, 4).unwrap();
+    assert_eq!(page1.len(), 2);
+    assert_eq!(page2.len(), 2);
+    assert_eq!(page3.len(), 2);
+    assert_ne!(page1[0].file_path, page2[0].file_path);
+    assert_ne!(page2[0].file_path, page3[0].file_path);
+}
+
+#[test]
+fn medium_19_metadata_patch_distinguishes_omitted_vs_explicit_null_clear() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    save(
+        &mut vault,
+        "사역/일정.md",
+        "---\nstatus: \"진행중\"\ndue_date: \"2026-12-30\"\ndate: \"2026-12-30\"\nassignee: \"김간사\"\ntags: [\"사역\"]\n---\n# 일정\n\n본문 유지",
+        None,
+    );
+
+    // 1. Omitting dueDate & assignee in JSON leaves both fields untouched (Unchanged).
+    let omit_payload: UpdateNoteMetadataPayload = serde_json::from_str(
+        r#"{"filePath": "사역/일정.md", "status": "완료"}"#,
+    )
+    .unwrap();
+    let after_omit = vault.update_note_metadata(omit_payload).unwrap();
+    assert_eq!(after_omit.status, "완료");
+    assert_eq!(after_omit.due_date.as_deref(), Some("2026-12-30"));
+    assert_eq!(after_omit.assignee.as_deref(), Some("김간사"));
+
+    // 2. Sending explicit null clears due_date (including legacy `date`) and assignee from disk & SQLite.
+    let clear_payload: UpdateNoteMetadataPayload = serde_json::from_str(
+        r#"{"filePath": "사역/일정.md", "dueDate": null, "assignee": null}"#,
+    )
+    .unwrap();
+    let after_clear = vault.update_note_metadata(clear_payload).unwrap();
+    assert_eq!(after_clear.status, "완료");
+    assert_eq!(after_clear.due_date, None);
+    assert_eq!(after_clear.assignee, None);
+
+    let on_disk = fs::read_to_string(env.vault_dir.join("사역/일정.md")).unwrap();
+    assert!(!on_disk.contains("due_date:"));
+    assert!(!on_disk.contains("\ndate:"));
+    assert!(!on_disk.contains("assignee:"));
+    assert!(on_disk.contains("본문 유지"));
+
+    // SQLite metadata cache also reflects cleared values.
+    let cached = vault.list_note_metadata(Some("사역")).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].due_date, None);
+    assert_eq!(cached[0].assignee, None);
 }

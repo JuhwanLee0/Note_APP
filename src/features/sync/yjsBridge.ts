@@ -175,11 +175,15 @@ export class YjsNoteSession {
     return Y.encodeStateAsUpdate(this.doc);
   }
 
-  setLastExportedHash(hash: string | null): void {
-    this.lastExportedHash = hash;
+  persistNow(): void {
     if (this.initialized && !this.disposed) {
       this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
     }
+  }
+
+  setLastExportedHash(hash: string | null): void {
+    this.lastExportedHash = hash;
+    this.persistNow();
   }
 
   /**
@@ -460,39 +464,86 @@ export class YjsNoteSession {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.persistNow();
     this.disposed = true;
     this.onPersist = undefined;
     this.disconnect();
   }
+
+  destroy(): void {
+    this.dispose();
+    try {
+      this.doc.destroy();
+    } catch {
+      // ignore double-destroy
+    }
+  }
 }
 
+export const DEFAULT_MAX_YJS_SESSIONS = 15;
+
 export class SyncManager {
+  private readonly maxSessions: number;
   private activeVaultId: string | null = null;
+  private activeNoteKey: string | null = null;
   private sessions = new Map<string, YjsNoteSession>();
+
+  constructor(maxSessions = DEFAULT_MAX_YJS_SESSIONS) {
+    this.maxSessions = Math.max(1, maxSessions);
+  }
 
   get currentVaultId(): string | null {
     return this.activeVaultId;
   }
 
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+
   /**
    * Critical 04 Fix:
-   * Immediately disposes all WebSockets and Yjs sessions from the previous Vault
-   * before activating the new Vault.
+   * Immediately disposes & destroys all WebSockets and Yjs sessions from the
+   * previous Vault before activating the new Vault.
    */
   switchVault(vaultId: string | null): void {
     this.disconnectAll();
     this.activeVaultId = vaultId;
+    this.activeNoteKey = null;
+  }
+
+  setActiveNote(vaultId: string, noteId: string | null): void {
+    if (!noteId) {
+      this.activeNoteKey = null;
+      return;
+    }
+    const key = `${vaultId}:${noteId}`;
+    this.activeNoteKey = key;
+    this.touch(key);
+  }
+
+  /**
+   * Issue 17 Fix: Persist pending state, close WebSocket, and destroy Y.Doc
+   * when a note becomes inactive on note switch.
+   */
+  deactivateNote(vaultId: string, noteId: string): void {
+    this.disconnectNote(vaultId, noteId);
   }
 
   getSession(vaultId: string, noteId: string): YjsNoteSession | undefined {
     if (this.activeVaultId && this.activeVaultId !== vaultId) return undefined;
-    return this.sessions.get(`${vaultId}:${noteId}`);
+    const key = `${vaultId}:${noteId}`;
+    const existing = this.sessions.get(key);
+    if (existing && !existing.isDisposed) {
+      this.touch(key);
+      return existing;
+    }
+    return undefined;
   }
 
   getOrCreateSession(options: YjsSessionOptions): YjsNoteSession {
     const vaultId = options.vaultId ?? this.activeVaultId ?? 'default';
     if (this.activeVaultId !== null && this.activeVaultId !== vaultId) {
-      // Switching implicitly tears down stale vault sessions first
       this.switchVault(vaultId);
     } else if (this.activeVaultId === null) {
       this.activeVaultId = vaultId;
@@ -500,10 +551,14 @@ export class SyncManager {
 
     const key = `${vaultId}:${options.noteId}`;
     const existing = this.sessions.get(key);
-    if (existing && !existing.isDisposed) return existing;
+    if (existing && !existing.isDisposed) {
+      this.touch(key);
+      return existing;
+    }
 
     const session = new YjsNoteSession({ ...options, vaultId });
     this.sessions.set(key, session);
+    this.evictLruIfNeeded(key);
     return session;
   }
 
@@ -511,16 +566,49 @@ export class SyncManager {
     const key = `${vaultId}:${noteId}`;
     const session = this.sessions.get(key);
     if (session) {
-      session.dispose();
+      session.destroy();
       this.sessions.delete(key);
+    }
+    if (this.activeNoteKey === key) {
+      this.activeNoteKey = null;
     }
   }
 
   disconnectAll(): void {
     for (const s of this.sessions.values()) {
-      s.dispose();
+      s.destroy();
     }
     this.sessions.clear();
+    this.activeNoteKey = null;
+  }
+
+  private touch(key: string): void {
+    const session = this.sessions.get(key);
+    if (!session) return;
+    this.sessions.delete(key);
+    this.sessions.set(key, session);
+  }
+
+  private evictLruIfNeeded(protectedKey: string): void {
+    while (this.sessions.size > this.maxSessions) {
+      let victimKey: string | null = null;
+      for (const candidateKey of this.sessions.keys()) {
+        if (candidateKey === protectedKey || candidateKey === this.activeNoteKey) {
+          continue;
+        }
+        victimKey = candidateKey;
+        break;
+      }
+      if (!victimKey) {
+        // Fallback if all entries are protected (e.g. maxSessions === 1)
+        const first = this.sessions.keys().next();
+        if (first.done || first.value === protectedKey) break;
+        victimKey = first.value;
+      }
+      const victim = this.sessions.get(victimKey);
+      this.sessions.delete(victimKey);
+      victim?.destroy();
+    }
   }
 }
 

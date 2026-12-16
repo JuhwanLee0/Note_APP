@@ -99,7 +99,12 @@ export function applyFrontmatterProps(
 
   if (patch.title !== undefined) setKey('title', patch.title);
   if (patch.status !== undefined) setKey('status', patch.status);
-  if (patch.dueDate !== undefined) setKey('due_date', patch.dueDate);
+  if (patch.dueDate !== undefined) {
+    setKey('due_date', patch.dueDate);
+    if (patch.dueDate === null || patch.dueDate.trim() === '') {
+      setKey('date', null);
+    }
+  }
   if (patch.assignee !== undefined) setKey('assignee', patch.assignee);
   if (patch.tags !== undefined) {
     const idx = lines.findIndex((l) => /^\s*tags\s*:/.test(l));

@@ -444,46 +444,87 @@ pub fn search_notes(
     conn: &Connection,
     raw_query: &str,
 ) -> Result<Vec<SearchResult>, rusqlite::Error> {
+    search_notes_paginated(conn, raw_query, 50, 0)
+}
+
+/// Candidate-limited SQLite search without loading all notes or OCR text into memory.
+pub fn search_notes_paginated(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<SearchResult>, rusqlite::Error> {
     let query = normalize_nfc(raw_query.trim());
-    if query.is_empty() {
+    if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let needle = query.to_lowercase();
+    let candidate_cap = limit
+        .saturating_add(offset)
+        .saturating_mul(4)
+        .clamp(60, 500) as i64;
 
-    let mut fts_scores: HashMap<String, f64> = HashMap::new();
-    // FTS5 trigram tokenizer matches substrings of length >= 3 characters.
+    let mut rows: Vec<(String, String, String, String, String, Option<f64>)> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Primary path: FTS5 trigram index for 3+ char queries (fast indexed candidate fetch).
     if let Some(fts_query) = build_trigram_fts_query(&query) {
-        let mut stmt =
-            conn.prepare("SELECT note_id, bm25(notes_fts) FROM notes_fts WHERE notes_fts MATCH ?1")?;
-        let iter = stmt.query_map(params![fts_query], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        })?;
-        for item in iter {
-            let (note_id, score) = item?;
-            fts_scores.insert(note_id, score);
-        }
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT n.id, n.title, n.file_path, f.body, f.ocr_text
-         FROM notes n
-         JOIN notes_fts f ON f.note_id = n.id",
-    )?;
-    let rows: Vec<(String, String, String, String, String)> = stmt
-        .query_map([], |row| {
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.title, n.file_path, f.body, f.ocr_text, bm25(notes_fts)
+             FROM notes_fts f
+             JOIN notes n ON n.id = f.note_id
+             WHERE notes_fts MATCH ?1
+             ORDER BY bm25(notes_fts) ASC
+             LIMIT ?2",
+        )?;
+        let iter = stmt.query_map(params![fts_query, candidate_cap], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                Some(row.get::<_, f64>(5)?),
             ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
+        })?;
+        for item in iter {
+            let row = item?;
+            if seen_ids.insert(row.0.clone()) {
+                rows.push(row);
+            }
+        }
+    } else {
+        // 2. Short queries (< 3 chars): SQLite-side candidate filtering with LIMIT
+        // (avoids loading non-matching documents/OCR text into Rust memory).
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.title, n.file_path, f.body, f.ocr_text
+             FROM notes n
+             JOIN notes_fts f ON f.note_id = n.id
+             WHERE instr(lower(n.title), ?1) > 0
+                OR instr(lower(f.body), ?1) > 0
+                OR instr(lower(f.ocr_text), ?1) > 0
+             LIMIT ?2",
+        )?;
+        let iter = stmt.query_map(params![needle, candidate_cap], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                None,
+            ))
+        })?;
+        for item in iter {
+            let row = item?;
+            if seen_ids.insert(row.0.clone()) {
+                rows.push(row);
+            }
+        }
+    }
 
-    let mut results = Vec::new();
-    for (note_id, title, file_path, body, ocr_text) in rows {
+    let mut results = Vec::with_capacity(rows.len());
+    for (note_id, title, file_path, body, ocr_text, fts_hit) in rows {
         let norm_title = normalize_nfc(&title);
         let norm_body = normalize_nfc(&body);
         let norm_ocr = normalize_nfc(&ocr_text);
@@ -503,7 +544,6 @@ pub fn search_notes(
 
         let body_contains = body_lower.contains(&needle);
         let ocr_contains = ocr_lower.contains(&needle);
-        let fts_hit = fts_scores.get(&note_id).copied();
 
         let rank = if let Some(rank) = title_rank {
             if title_lower == needle {
@@ -545,7 +585,7 @@ pub fn search_notes(
             .then_with(|| a.note_id.cmp(&b.note_id))
     });
 
-    Ok(results)
+    Ok(results.into_iter().skip(offset).take(limit).collect())
 }
 
 fn build_trigram_fts_query(query: &str) -> Option<String> {

@@ -194,4 +194,48 @@ describe('yjsBridge', () => {
     expect(url).toContain('wss://sync.linknote.org/spaces/mission/folders/');
     expect(url).toContain('token=tok.123');
   });
+
+  it('[Medium 17] bounds sessions with LRU eviction, persists state, and destroys Y.Doc on eviction/deactivation', () => {
+    const persistedIds: string[] = [];
+    const manager = new SyncManager(2);
+    manager.switchVault('vault-1');
+
+    const s1 = manager.getOrCreateSession({
+      vaultId: 'vault-1',
+      noteId: 'doc-1',
+      onPersist: () => persistedIds.push('doc-1'),
+    });
+    s1.bootstrapBrandNewNote('doc 1');
+    manager.setActiveNote('vault-1', 'doc-1');
+
+    const s2 = manager.getOrCreateSession({
+      vaultId: 'vault-1',
+      noteId: 'doc-2',
+      onPersist: () => persistedIds.push('doc-2'),
+    });
+    s2.bootstrapBrandNewNote('doc 2');
+
+    // Touch doc-1 as active, then add doc-3 -> cap is 2, so non-active LRU (doc-2) must be evicted!
+    const s3 = manager.getOrCreateSession({
+      vaultId: 'vault-1',
+      noteId: 'doc-3',
+      onPersist: () => persistedIds.push('doc-3'),
+    });
+    s3.bootstrapBrandNewNote('doc 3');
+
+    expect(manager.sessionCount).toBe(2);
+    expect(s1.isDisposed).toBe(false);
+    expect(s2.isDisposed).toBe(true);
+    expect(manager.getSession('vault-1', 'doc-2')).toBeUndefined();
+    expect(manager.getSession('vault-1', 'doc-3')).toBe(s3);
+    expect(persistedIds).toContain('doc-2');
+
+    // Switching away from doc-1 via deactivateNote persists and disconnects doc-1 cleanly
+    persistedIds.length = 0;
+    manager.deactivateNote('vault-1', 'doc-1');
+    expect(persistedIds).toContain('doc-1');
+    expect(s1.isDisposed).toBe(true);
+    expect(manager.getSession('vault-1', 'doc-1')).toBeUndefined();
+    expect(manager.sessionCount).toBe(1);
+  });
 });

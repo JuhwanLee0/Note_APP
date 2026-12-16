@@ -253,9 +253,18 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   clearConflict: () => set({ conflictMessage: null }),
 
   selectNote: (noteId: string) => {
-    const { notes, vaultId } = get();
+    const { notes, vaultId, activeNoteId: prevActiveNoteId } = get();
     const target = notes.find((n) => n.id === noteId);
     if (!target) return;
+
+    // Issue 17 Fix: persist & release inactive note's live WS before activating new note
+    if (vaultId && prevActiveNoteId && prevActiveNoteId !== target.id) {
+      syncManager.deactivateNote(vaultId, prevActiveNoteId);
+    }
+    if (vaultId) {
+      syncManager.setActiveNote(vaultId, target.id);
+    }
+
     set({
       activeNoteId: target.id,
       backlinks: computeBacklinks(target, notes),
@@ -592,13 +601,20 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         return;
       }
 
+      // Issue 19 Fix: Apply authoritative backend-returned metadata immediately to UI state
+      set((state) => ({
+        metadataRecords: state.metadataRecords.map((m) =>
+          m.noteId === updatedRecord.noteId ? updatedRecord : m
+        ),
+        lastSavedAt: updatedRecord.updatedAt,
+      }));
+
       // Reload fresh hash after metadata write so subsequent body saves have the exact contentHash!
       await get().refreshIndexState();
       const refreshed = get().notes.find((n) => n.id === noteId);
       if (session && refreshed && !session.isDisposed) {
         session.setLastExportedHash(refreshed.contentHash);
       }
-      set({ lastSavedAt: updatedRecord.updatedAt });
     } catch (err) {
       if (err instanceof VaultMismatchError) return;
       set({

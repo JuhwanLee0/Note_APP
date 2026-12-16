@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   TAG_SYNC_STEP1,
   TAG_SYNC_STEP2,
@@ -290,5 +290,96 @@ describe("YjsRoom Durable Object", () => {
       new Request("https://yjs-room.internal/connect"),
     );
     expect(notUpgrade.status).toBe(426);
+  });
+
+  it("[Medium 21] recovers broadcast updates from durable WAL before snapshot alarm and compacts WAL on alarm", async () => {
+    const ctx = new FakeDurableObjectState();
+    const room = new YjsRoom(ctx.asState(), {});
+    await room.waitForReady();
+    const writer = newConnection(ctx, "alice", "editor");
+
+    const doc = new Y.Doc();
+    doc.getText("body").insert(0, "before-crash update");
+    await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+
+    // Snapshot has NOT been compacted yet, but durable WAL entry already exists!
+    expect(ctx.storageMap.has("snapshot")).toBe(false);
+    const walKeysBefore = [...ctx.storageMap.keys()].filter((k) =>
+      k.startsWith("wal:"),
+    );
+    expect(walKeysBefore.length).toBe(1);
+
+    // Simulate crash & cold restart WITHOUT firing alarm()
+    const restartedCtx = new FakeDurableObjectState();
+    restartedCtx.storageMap = new Map(ctx.storageMap);
+    const restartedRoom = new YjsRoom(restartedCtx.asState(), {});
+    await restartedRoom.waitForReady();
+
+    const reader = newConnection(restartedCtx, "bob", "reader");
+    const recoveredDoc = new Y.Doc();
+    await pullFromServer(restartedRoom, reader, recoveredDoc);
+    expect(recoveredDoc.getText("body").toString()).toBe("before-crash update");
+
+    // Firing alarm compacts snapshot and deletes WAL keys
+    await restartedRoom.alarm();
+    expect(restartedCtx.storageMap.has("snapshot")).toBe(true);
+    const walKeysAfter = [...restartedCtx.storageMap.keys()].filter((k) =>
+      k.startsWith("wal:"),
+    );
+    expect(walKeysAfter.length).toBe(0);
+  });
+
+  it("[Medium 21] enforces maxWait (2s) under continuous edits and falls back when setAlarm fails", async () => {
+    vi.useFakeTimers();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.setSystemTime(10_000);
+      const ctx = new FakeDurableObjectState();
+      const room = new YjsRoom(ctx.asState(), {});
+      await room.waitForReady();
+      const writer = newConnection(ctx, "alice", "editor");
+
+      const doc = new Y.Doc();
+      // Edit at t=10_000 -> alarm at 10_500 (maxDeadline = 12_000)
+      doc.getText("body").insert(0, "a");
+      await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+      expect(ctx.alarmAt).toBe(10_500);
+
+      // Edit at t=11_700 -> desired 12_200 is clamped to maxDeadline 12_000!
+      vi.setSystemTime(11_700);
+      doc.getText("body").insert(1, "b");
+      await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+      expect(ctx.alarmAt).toBe(12_000);
+
+      // Edit at t=12_000 (reached maxDeadline) -> forces immediate snapshot compaction
+      vi.setSystemTime(12_000);
+      doc.getText("body").insert(2, "c");
+      await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+      expect(ctx.storageMap.has("snapshot")).toBe(true);
+      expect(
+        [...ctx.storageMap.keys()].filter((k) => k.startsWith("wal:")),
+      ).toHaveLength(0);
+
+      // If setAlarm throws, room logs error and falls back to immediate snapshot persistence
+      ctx.storage.setAlarm = async () => {
+        throw new Error("alarm quota exceeded");
+      };
+      vi.setSystemTime(13_000);
+      doc.getText("body").insert(3, "d");
+      await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+      expect(errSpy).toHaveBeenCalled();
+
+      const verifyCtx = new FakeDurableObjectState();
+      verifyCtx.storageMap = new Map(ctx.storageMap);
+      const verifyRoom = new YjsRoom(verifyCtx.asState(), {});
+      await verifyRoom.waitForReady();
+      const reader = newConnection(verifyCtx, "bob", "reader");
+      const verifyDoc = new Y.Doc();
+      await pullFromServer(verifyRoom, reader, verifyDoc);
+      expect(verifyDoc.getText("body").toString()).toBe("abcd");
+    } finally {
+      errSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,4 +1,5 @@
-import { FileText, Plus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { FileText, Plus, X } from 'lucide-react';
 import {
   NOTE_STATUSES,
   type NoteMetadataRecord,
@@ -21,6 +22,58 @@ const STATUS_BADGE: Record<NoteStatus, string> = {
   진행중: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   완료: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
 };
+
+function AssigneeCell({
+  value,
+  onCommit,
+}: {
+  value: string | null;
+  onCommit: (next: string | null) => void;
+}) {
+  const [draft, setDraft] = useState(value ?? '');
+
+  useEffect(() => {
+    setDraft(value ?? '');
+  }, [value]);
+
+  const commit = () => {
+    const normalized = draft.trim() || null;
+    if (normalized !== (value ?? null)) {
+      onCommit(normalized);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-1">
+      <input
+        type="text"
+        value={draft}
+        placeholder="담당자 입력"
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            e.currentTarget.blur();
+          }
+        }}
+        className="w-28 rounded border border-transparent bg-transparent px-2 py-1 text-xs text-zinc-200 placeholder-zinc-600 hover:border-zinc-800 focus:border-indigo-500 focus:bg-zinc-900 focus:outline-none"
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => {
+            setDraft('');
+            onCommit(null);
+          }}
+          className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+          title="담당자 삭제"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function TableView({
   records,
@@ -98,29 +151,33 @@ export function TableView({
                   </select>
                 </td>
                 <td className="px-3 py-2.5">
-                  <input
-                    type="date"
-                    value={rec.dueDate ?? ''}
-                    onChange={(e) =>
-                      onUpdateMetadata(rec.noteId, {
-                        dueDate: e.target.value || null,
-                      })
-                    }
-                    className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-                  />
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="date"
+                      value={rec.dueDate ?? ''}
+                      onChange={(e) =>
+                        onUpdateMetadata(rec.noteId, {
+                          dueDate: e.target.value || null,
+                        })
+                      }
+                      className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                    />
+                    {rec.dueDate && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateMetadata(rec.noteId, { dueDate: null })}
+                        className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                        title="기한 삭제"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </td>
                 <td className="px-3 py-2.5">
-                  <input
-                    type="text"
-                    defaultValue={rec.assignee ?? ''}
-                    placeholder="담당자 입력"
-                    onBlur={(e) => {
-                      const val = e.target.value.trim() || null;
-                      if (val !== rec.assignee) {
-                        onUpdateMetadata(rec.noteId, { assignee: val });
-                      }
-                    }}
-                    className="w-28 rounded border border-transparent bg-transparent px-2 py-1 text-xs text-zinc-200 placeholder-zinc-600 hover:border-zinc-800 focus:border-indigo-500 focus:bg-zinc-900 focus:outline-none"
+                  <AssigneeCell
+                    value={rec.assignee}
+                    onCommit={(assignee) => onUpdateMetadata(rec.noteId, { assignee })}
                   />
                 </td>
                 <td className="px-3 py-2.5">

@@ -32,8 +32,8 @@ export const ipc = {
   saveNote: (payload: SaveNotePayload) =>
     invoke<SaveNoteResult>('save_note', { payload }),
 
-  searchNotes: (query: string) =>
-    invoke<SearchResult[]>('search_notes', { query }),
+  searchNotes: (query: string, limit = 30, offset = 0) =>
+    invoke<SearchResult[]>('search_notes', { query, limit, offset }),
 
   getBacklinks: (noteId: string) =>
     invoke<BacklinkItem[]>('get_backlinks', { noteId }),

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
@@ -159,6 +159,29 @@ pub struct NoteMetadataRecord {
     pub updated_at: i64,
 }
 
+/// Distinguishes between an omitted JSON field (`Unchanged`), an explicit
+/// `null` (`Clear`), and a provided value (`Set(T)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum NullablePatch<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NullablePatch<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(NullablePatch::Set(v)),
+            None => Ok(NullablePatch::Clear),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNoteMetadataPayload {
@@ -167,8 +190,10 @@ pub struct UpdateNoteMetadataPayload {
     pub file_path: String,
     pub title: Option<String>,
     pub status: Option<String>,
-    pub due_date: Option<String>,
-    pub assignee: Option<String>,
+    #[serde(default)]
+    pub due_date: NullablePatch<String>,
+    #[serde(default)]
+    pub assignee: NullablePatch<String>,
     pub tags: Option<Vec<String>>,
     pub expected_hash: Option<String>,
 }
@@ -672,20 +697,34 @@ impl VaultState {
                 fm.set("status", &format!("\"{}\"", clean.replace('"', "\\\"")));
             }
         }
-        if let Some(due_date) = payload.due_date.as_deref() {
-            let clean = due_date.trim();
-            if clean.is_empty() {
+        match &payload.due_date {
+            NullablePatch::Unchanged => {}
+            NullablePatch::Clear => {
                 fm.remove("due_date");
-            } else {
-                fm.set("due_date", &format!("\"{clean}\""));
+                fm.remove("date");
+            }
+            NullablePatch::Set(due_date) => {
+                let clean = due_date.trim();
+                if clean.is_empty() {
+                    fm.remove("due_date");
+                    fm.remove("date");
+                } else {
+                    fm.set("due_date", &format!("\"{clean}\""));
+                }
             }
         }
-        if let Some(assignee) = payload.assignee.as_deref() {
-            let clean = normalize_nfc(assignee.trim());
-            if clean.is_empty() {
+        match &payload.assignee {
+            NullablePatch::Unchanged => {}
+            NullablePatch::Clear => {
                 fm.remove("assignee");
-            } else {
-                fm.set("assignee", &format!("\"{}\"", clean.replace('"', "\\\"")));
+            }
+            NullablePatch::Set(assignee) => {
+                let clean = normalize_nfc(assignee.trim());
+                if clean.is_empty() {
+                    fm.remove("assignee");
+                } else {
+                    fm.set("assignee", &format!("\"{}\"", clean.replace('"', "\\\"")));
+                }
             }
         }
         if let Some(tags) = payload.tags.as_ref() {
@@ -721,9 +760,19 @@ impl VaultState {
         })
     }
 
-    pub fn search_notes(&mut self, query: &str) -> Result<Vec<SearchResult>, VaultError> {
-        self.sync_index()?;
-        Ok(db::search_notes(&self.conn, query)?)
+    /// Issue 15 Fix: Search queries the SQLite index directly without running a
+    /// full-vault disk `sync_index()` on every keystroke.
+    pub fn search_notes(&self, query: &str) -> Result<Vec<SearchResult>, VaultError> {
+        self.search_notes_paginated(query, 50, 0)
+    }
+
+    pub fn search_notes_paginated(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SearchResult>, VaultError> {
+        Ok(db::search_notes_paginated(&self.conn, query, limit, offset)?)
     }
 
     pub fn get_backlinks(&mut self, note_id: &str) -> Result<Vec<BacklinkItem>, VaultError> {
