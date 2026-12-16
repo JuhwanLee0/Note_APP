@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import TaskList from '@tiptap/extension-task-list';
@@ -7,16 +7,21 @@ import Placeholder from '@tiptap/extension-placeholder';
 import Link from '@tiptap/extension-link';
 import { Markdown } from 'tiptap-markdown';
 import {
+  Bold,
   CheckSquare,
   Code,
   FileText,
   Heading1,
   Heading2,
   Heading3,
+  Italic,
+  Link2,
   List,
   Minus,
+  Plus,
   Quote,
   Sparkles,
+  Strikethrough,
 } from 'lucide-react';
 import {
   WikiLinkExtension,
@@ -39,7 +44,6 @@ interface SlashCommandItem {
   description: string;
   keywords: string;
   icon: 'h1' | 'h2' | 'h3' | 'list' | 'todo' | 'quote' | 'code' | 'hr' | 'template';
-  template?: NoteTemplate;
   run: () => void;
 }
 
@@ -70,6 +74,16 @@ export function NoteEditor({
     selectedIndex: number;
   }>({ open: false, query: '', from: 0, to: 0, selectedIndex: 0 });
 
+  const [selectionBar, setSelectionBar] = useState<{
+    visible: boolean;
+    top: number;
+    left: number;
+    selectedText: string;
+  }>({ visible: false, top: 0, left: 0, selectedText: '' });
+
+  // Refs for latest menu state inside ProseMirror handleKeyDown
+  const menuKeyHandlerRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -79,7 +93,7 @@ export function NoteEditor({
       TaskItem.configure({ nested: true }),
       Link.configure({ openOnClick: false }),
       Placeholder.configure({
-        placeholder: "'/' 로 블록이나 템플릿을 추가하고, '[[' 로 노트를 연결하세요...",
+        placeholder: "'/' 로 블록·템플릿 추가, '[[' 로 노트 연결, 텍스트 드래그로 빠른 서식...",
       }),
       Markdown.configure({
         html: true,
@@ -120,15 +134,37 @@ export function NoteEditor({
         },
       },
       handleKeyDown: (_view, event) => {
-        // Prevent Korean IME composition Enter from prematurely confirming menus
         if (event.isComposing || isComposingRef.current) {
           return false;
         }
-        return false;
+        return menuKeyHandlerRef.current(event);
       },
     },
+    onSelectionUpdate: ({ editor: ed }) => {
+      const { from, to, empty } = ed.state.selection;
+      if (empty || to - from < 1) {
+        setSelectionBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+
+      const selectedText = ed.state.doc.textBetween(from, to, ' ').trim();
+      if (!selectedText) {
+        setSelectionBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+
+      const startCoords = ed.view.coordsAtPos(from);
+      const endCoords = ed.view.coordsAtPos(to);
+      const centerX = (startCoords.left + endCoords.right) / 2;
+      const topY = Math.max(12, Math.min(startCoords.top, endCoords.top) - 46);
+      setSelectionBar({
+        visible: true,
+        top: topY,
+        left: centerX,
+        selectedText,
+      });
+    },
     onUpdate: ({ editor: ed }) => {
-      // Detect '/' slash trigger and '[[' wikilink trigger around cursor
       const { selection } = ed.state;
       const { $from } = selection;
       const textBefore = $from.parent.textBetween(
@@ -147,7 +183,7 @@ export function NoteEditor({
           query,
           from,
           to: selection.from,
-          selectedIndex: prev.open ? prev.selectedIndex : 0,
+          selectedIndex: prev.open && prev.query === query ? prev.selectedIndex : 0,
         }));
         setSlashMenu((prev) => (prev.open ? { ...prev, open: false } : prev));
       } else {
@@ -164,13 +200,12 @@ export function NoteEditor({
           query,
           from,
           to: selection.from,
-          selectedIndex: prev.open ? prev.selectedIndex : 0,
+          selectedIndex: prev.open && prev.query === query ? prev.selectedIndex : 0,
         }));
       } else {
         setSlashMenu((prev) => (prev.open ? { ...prev, open: false } : prev));
       }
 
-      // Debounced markdown save
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
         const storage = ed.storage as unknown as {
@@ -182,14 +217,21 @@ export function NoteEditor({
     },
   });
 
-  // Sync editor content when switching to another note
+  // Sync editor when switching notes or when external action (e.g. unlinked mention click) updates content
   useEffect(() => {
     if (!editor) return;
+    const storage = editor.storage as unknown as {
+      markdown?: { getMarkdown: () => string };
+    };
+    const currentMd = storage.markdown?.getMarkdown() ?? '';
     if (lastLoadedNoteIdRef.current !== note.id) {
       lastLoadedNoteIdRef.current = note.id;
       editor.commands.setContent(preprocessWikiLinksForEditor(note.content));
       setSlashMenu((prev) => ({ ...prev, open: false }));
       setWikiMenu((prev) => ({ ...prev, open: false }));
+      setSelectionBar((prev) => ({ ...prev, visible: false }));
+    } else if (!editor.isFocused && currentMd.trim() !== note.content.trim()) {
+      editor.commands.setContent(preprocessWikiLinksForEditor(note.content));
     }
   }, [editor, note.id, note.content]);
 
@@ -201,6 +243,12 @@ export function NoteEditor({
 
   const slashItems = useMemo<SlashCommandItem[]>(() => {
     if (!editor) return [];
+    const range = { from: slashMenu.from, to: slashMenu.to };
+    const deleteIfTriggered = () =>
+      slashMenu.open
+        ? editor.chain().focus().deleteRange(range)
+        : editor.chain().focus();
+
     const base: SlashCommandItem[] = [
       {
         id: 'h1',
@@ -208,7 +256,7 @@ export function NoteEditor({
         description: '큰 섹션 제목',
         keywords: 'h1 heading 제목1',
         icon: 'h1',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).setHeading({ level: 1 }).run(),
+        run: () => deleteIfTriggered().setHeading({ level: 1 }).run(),
       },
       {
         id: 'h2',
@@ -216,7 +264,7 @@ export function NoteEditor({
         description: '중간 섹션 제목',
         keywords: 'h2 heading 제목2',
         icon: 'h2',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).setHeading({ level: 2 }).run(),
+        run: () => deleteIfTriggered().setHeading({ level: 2 }).run(),
       },
       {
         id: 'h3',
@@ -224,7 +272,7 @@ export function NoteEditor({
         description: '작은 소제목',
         keywords: 'h3 heading 제목3',
         icon: 'h3',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).setHeading({ level: 3 }).run(),
+        run: () => deleteIfTriggered().setHeading({ level: 3 }).run(),
       },
       {
         id: 'todo',
@@ -232,7 +280,7 @@ export function NoteEditor({
         description: '할 일 목록 추가',
         keywords: 'todo checklist 체크리스트 할일',
         icon: 'todo',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).toggleTaskList().run(),
+        run: () => deleteIfTriggered().toggleTaskList().run(),
       },
       {
         id: 'bullet',
@@ -240,7 +288,7 @@ export function NoteEditor({
         description: '간단한 목록 만들기',
         keywords: 'bullet list 목록',
         icon: 'list',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).toggleBulletList().run(),
+        run: () => deleteIfTriggered().toggleBulletList().run(),
       },
       {
         id: 'quote',
@@ -248,7 +296,7 @@ export function NoteEditor({
         description: '말씀 구절이나 핵심 문장 강조',
         keywords: 'quote blockquote 인용',
         icon: 'quote',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).toggleBlockquote().run(),
+        run: () => deleteIfTriggered().toggleBlockquote().run(),
       },
       {
         id: 'code',
@@ -256,7 +304,7 @@ export function NoteEditor({
         description: '고정폭 코드/텍스트 블록',
         keywords: 'code block 코드',
         icon: 'code',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).toggleCodeBlock().run(),
+        run: () => deleteIfTriggered().toggleCodeBlock().run(),
       },
       {
         id: 'hr',
@@ -264,7 +312,7 @@ export function NoteEditor({
         description: '문단 나누기',
         keywords: 'divider hr 구분선',
         icon: 'hr',
-        run: () => editor.chain().focus().deleteRange({ from: slashMenu.from, to: slashMenu.to }).setHorizontalRule().run(),
+        run: () => deleteIfTriggered().setHorizontalRule().run(),
       },
     ];
 
@@ -274,16 +322,12 @@ export function NoteEditor({
       description: tpl.description,
       keywords: `템플릿 template ${tpl.name}`,
       icon: 'template',
-      template: tpl,
       run: () => {
         const rendered = renderTemplate(tpl.content, {
           title: note.title,
           author: '선교회 멤버',
         });
-        editor
-          .chain()
-          .focus()
-          .deleteRange({ from: slashMenu.from, to: slashMenu.to })
+        deleteIfTriggered()
           .insertContent(preprocessWikiLinksForEditor(rendered))
           .run();
       },
@@ -297,7 +341,7 @@ export function NoteEditor({
         item.label.toLowerCase().includes(q) ||
         item.keywords.toLowerCase().includes(q)
     );
-  }, [editor, note.title, slashMenu.from, slashMenu.query, slashMenu.to, templates]);
+  }, [editor, note.title, slashMenu.from, slashMenu.open, slashMenu.query, slashMenu.to, templates]);
 
   const wikiSuggestions = useMemo(() => {
     const q = wikiMenu.query.normalize('NFC').trim().toLowerCase();
@@ -309,16 +353,128 @@ export function NoteEditor({
     return filtered.slice(0, 7);
   }, [allNotes, note.id, wikiMenu.query]);
 
-  const insertSelectedWikiLink = (targetTitle: string) => {
-    if (!editor || !targetTitle.trim()) return;
+  const wikiOptions = useMemo(() => {
+    const list = wikiSuggestions.map((n) => ({
+      key: n.id,
+      title: n.title,
+      subtitle: n.filePath,
+      isNew: false,
+    }));
+    const q = wikiMenu.query.trim();
+    const hasExact = wikiSuggestions.some(
+      (n) => n.title.normalize('NFC').toLowerCase() === q.normalize('NFC').toLowerCase()
+    );
+    if (q && !hasExact) {
+      list.push({
+        key: '__new__',
+        title: q,
+        subtitle: '새 노트로 연결 만들기',
+        isNew: true,
+      });
+    }
+    return list;
+  }, [wikiMenu.query, wikiSuggestions]);
+
+  const insertSelectedWikiLink = useCallback(
+    (targetTitle: string) => {
+      if (!editor || !targetTitle.trim()) return;
+      const chain = wikiMenu.open
+        ? editor.chain().focus().deleteRange({ from: wikiMenu.from, to: wikiMenu.to })
+        : editor.chain().focus();
+      chain.insertWikiLink(targetTitle.trim()).insertContent(' ').run();
+      setWikiMenu((prev) => ({ ...prev, open: false }));
+    },
+    [editor, wikiMenu.from, wikiMenu.open, wikiMenu.to]
+  );
+
+  // Wire keyboard navigation (ArrowUp / ArrowDown / Enter / Escape) for active popup menu
+  useEffect(() => {
+    menuKeyHandlerRef.current = (event: KeyboardEvent) => {
+      if (wikiMenu.open && wikiOptions.length > 0) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          setWikiMenu((prev) => ({
+            ...prev,
+            selectedIndex: (prev.selectedIndex + 1) % wikiOptions.length,
+          }));
+          return true;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          setWikiMenu((prev) => ({
+            ...prev,
+            selectedIndex: (prev.selectedIndex - 1 + wikiOptions.length) % wikiOptions.length,
+          }));
+          return true;
+        }
+        if (event.key === 'Enter' || event.key === 'Tab') {
+          event.preventDefault();
+          const picked = wikiOptions[wikiMenu.selectedIndex] ?? wikiOptions[0];
+          if (picked) insertSelectedWikiLink(picked.title);
+          return true;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          setWikiMenu((prev) => ({ ...prev, open: false }));
+          return true;
+        }
+      }
+
+      if (slashMenu.open && slashItems.length > 0) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          setSlashMenu((prev) => ({
+            ...prev,
+            selectedIndex: (prev.selectedIndex + 1) % slashItems.length,
+          }));
+          return true;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          setSlashMenu((prev) => ({
+            ...prev,
+            selectedIndex: (prev.selectedIndex - 1 + slashItems.length) % slashItems.length,
+          }));
+          return true;
+        }
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          const picked = slashItems[slashMenu.selectedIndex] ?? slashItems[0];
+          if (picked) {
+            picked.run();
+            setSlashMenu((prev) => ({ ...prev, open: false }));
+          }
+          return true;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          setSlashMenu((prev) => ({ ...prev, open: false }));
+          return true;
+        }
+      }
+
+      return false;
+    };
+  }, [
+    insertSelectedWikiLink,
+    slashItems,
+    slashMenu.open,
+    slashMenu.selectedIndex,
+    wikiMenu.open,
+    wikiMenu.selectedIndex,
+    wikiOptions,
+  ]);
+
+  const convertSelectionToWikiLink = () => {
+    if (!editor || !selectionBar.selectedText) return;
+    const { from, to } = editor.state.selection;
     editor
       .chain()
       .focus()
-      .deleteRange({ from: wikiMenu.from, to: wikiMenu.to })
-      .insertWikiLink(targetTitle.trim())
-      .insertContent(' ')
+      .deleteRange({ from, to })
+      .insertWikiLink(selectionBar.selectedText)
       .run();
-    setWikiMenu((prev) => ({ ...prev, open: false }));
+    setSelectionBar((prev) => ({ ...prev, visible: false }));
   };
 
   const renderSlashIcon = (icon: SlashCommandItem['icon']) => {
@@ -345,25 +501,135 @@ export function NoteEditor({
   };
 
   return (
-    <div className="relative flex-1">
+    <div className="relative flex flex-1 flex-col">
+      {/* Notion-style quick action bar */}
+      <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-zinc-800/70 pb-2.5 text-xs text-zinc-400">
+        <button
+          type="button"
+          onClick={() => {
+            if (!editor) return;
+            const pos = editor.state.selection.from;
+            setSlashMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
+          }}
+          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 hover:border-zinc-700 hover:text-zinc-200"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>블록 / 템플릿</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!editor) return;
+            const pos = editor.state.selection.from;
+            setWikiMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
+          }}
+          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-indigo-300 hover:border-indigo-500/40 hover:bg-indigo-500/10"
+        >
+          <Link2 className="h-3.5 w-3.5" />
+          <span>노트 연결 ([[)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => editor?.chain().focus().toggleTaskList().run()}
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-900 hover:text-zinc-200"
+        >
+          <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
+          <span>체크리스트</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => editor?.chain().focus().toggleBlockquote().run()}
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-900 hover:text-zinc-200"
+        >
+          <Quote className="h-3.5 w-3.5 text-amber-400" />
+          <span>인용</span>
+        </button>
+      </div>
+
       <EditorContent editor={editor} />
+
+      {/* Notion-style Selection Floating Toolbar */}
+      {selectionBar.visible && editor && (
+        <div
+          style={{ top: selectionBar.top, left: selectionBar.left }}
+          className="fixed z-50 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-zinc-700 bg-zinc-900/95 p-1 shadow-xl backdrop-blur"
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().toggleBold().run()}
+            className={`rounded p-1.5 hover:bg-zinc-800 ${
+              editor.isActive('bold') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            }`}
+            title="굵게"
+          >
+            <Bold className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().toggleItalic().run()}
+            className={`rounded p-1.5 hover:bg-zinc-800 ${
+              editor.isActive('italic') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            }`}
+            title="기울임"
+          >
+            <Italic className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().toggleStrike().run()}
+            className={`rounded p-1.5 hover:bg-zinc-800 ${
+              editor.isActive('strike') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            }`}
+            title="취소선"
+          >
+            <Strikethrough className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().toggleCode().run()}
+            className={`rounded p-1.5 hover:bg-zinc-800 ${
+              editor.isActive('code') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            }`}
+            title="인라인 코드"
+          >
+            <Code className="h-3.5 w-3.5" />
+          </button>
+          <div className="mx-1 h-4 w-px bg-zinc-700" />
+          <button
+            type="button"
+            onClick={convertSelectionToWikiLink}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-indigo-300 hover:bg-indigo-500/20"
+            title="선택한 텍스트를 [[위키링크]]로 연결"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            <span>노트 연결</span>
+          </button>
+        </div>
+      )}
 
       {slashMenu.open && slashItems.length > 0 && (
         <div className="fixed bottom-8 left-1/2 z-40 w-80 -translate-x-1/2 rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur">
-          <div className="px-2.5 py-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-            블록 & 템플릿 삽입
+          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-zinc-500">
+            <span>블록 & 템플릿 삽입</span>
+            <span>↑↓ 이동 · Enter 선택</span>
           </div>
           <div className="max-h-64 overflow-y-auto">
-            {slashItems.map((item) => (
+            {slashItems.map((item, idx) => (
               <button
                 key={item.id}
                 type="button"
+                onMouseEnter={() =>
+                  setSlashMenu((prev) => ({ ...prev, selectedIndex: idx }))
+                }
                 onMouseDown={(e) => {
                   e.preventDefault();
                   item.run();
                   setSlashMenu((prev) => ({ ...prev, open: false }));
                 }}
-                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-800"
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left ${
+                  idx === slashMenu.selectedIndex ? 'bg-indigo-500/20' : 'hover:bg-zinc-800'
+                }`}
               >
                 {renderSlashIcon(item.icon)}
                 <div className="min-w-0 flex-1">
@@ -382,48 +648,39 @@ export function NoteEditor({
 
       {wikiMenu.open && (
         <div className="fixed bottom-8 left-1/2 z-40 w-80 -translate-x-1/2 rounded-xl border border-indigo-500/40 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur">
-          <div className="px-2.5 py-1 text-[11px] font-medium text-indigo-300">
-            [[ 위키링크 연결
+          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-indigo-300">
+            <span>[[ 위키링크 연결</span>
+            <span className="text-zinc-500">↑↓ · Enter</span>
           </div>
           <div className="max-h-56 overflow-y-auto">
-            {wikiSuggestions.map((item) => (
+            {wikiOptions.map((opt, idx) => (
               <button
-                key={item.id}
+                key={opt.key}
                 type="button"
+                onMouseEnter={() =>
+                  setWikiMenu((prev) => ({ ...prev, selectedIndex: idx }))
+                }
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  insertSelectedWikiLink(item.title);
+                  insertSelectedWikiLink(opt.title);
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-800"
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left ${
+                  idx === wikiMenu.selectedIndex ? 'bg-indigo-500/25' : 'hover:bg-zinc-800'
+                }`}
               >
-                <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                <FileText
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    opt.isNew ? 'text-emerald-400' : 'text-indigo-400'
+                  }`}
+                />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium text-zinc-100">
-                    {item.title}
+                    {opt.isNew ? `+ 새 링크: [[${opt.title}]]` : opt.title}
                   </div>
-                  <div className="truncate text-[11px] text-zinc-500">
-                    {item.filePath}
-                  </div>
+                  <div className="truncate text-[11px] text-zinc-500">{opt.subtitle}</div>
                 </div>
               </button>
             ))}
-            {wikiMenu.query.trim() &&
-              !wikiSuggestions.some(
-                (n) =>
-                  n.title.normalize('NFC').toLowerCase() ===
-                  wikiMenu.query.normalize('NFC').trim().toLowerCase()
-              ) && (
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    insertSelectedWikiLink(wikiMenu.query.trim());
-                  }}
-                  className="mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed border-indigo-500/40 px-2.5 py-2 text-left text-xs text-indigo-300 hover:bg-indigo-500/10"
-                >
-                  <span>+ 새 링크 만들기: [[{wikiMenu.query.trim()}]]</span>
-                </button>
-              )}
           </div>
         </div>
       )}

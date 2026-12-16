@@ -24,6 +24,7 @@ interface NoteState {
   createNote: (title?: string, initialContent?: string) => Promise<NoteDocument>;
   updateActiveContent: (content: string, title?: string) => Promise<void>;
   openOrCreateWikiLink: (targetText: string) => Promise<NoteDocument>;
+  linkMentionInNote: (sourceNoteId: string, matchedText: string, targetTitle: string) => Promise<void>;
   applyTemplateToNewNote: (templateId: string, customTitle?: string) => Promise<NoteDocument>;
   setQuickOpenVisible: (visible: boolean) => void;
 }
@@ -117,6 +118,37 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       : targetText.trim();
     const cleanTitle = baseTitle.split('/').pop() || baseTitle;
     return createNote(cleanTitle);
+  },
+
+  linkMentionInNote: async (sourceNoteId: string, matchedText: string, targetTitle: string) => {
+    const { notes, activeNoteId } = get();
+    const source = notes.find((n) => n.id === sourceNoteId);
+    if (!source) return;
+
+    const idx = source.content.normalize('NFC').indexOf(matchedText.normalize('NFC'));
+    if (idx === -1) return;
+
+    const updatedContent =
+      source.content.slice(0, idx) +
+      `[[${targetTitle}]]` +
+      source.content.slice(idx + matchedText.length);
+
+    const saved = await vaultAdapter.saveNote(
+      source.filePath,
+      source.title,
+      updatedContent,
+      source.id
+    );
+
+    set((state) => {
+      const updatedNotes = state.notes.map((n) => (n.id === saved.id ? saved : n));
+      const active = updatedNotes.find((n) => n.id === activeNoteId) ?? null;
+      return {
+        notes: updatedNotes,
+        lastSavedAt: saved.updatedAt,
+        backlinks: active ? computeBacklinks(active, updatedNotes) : state.backlinks,
+      };
+    });
   },
 
   applyTemplateToNewNote: async (templateId: string, customTitle?: string) => {

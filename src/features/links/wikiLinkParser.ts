@@ -103,3 +103,62 @@ export function computeBacklinks(
 
   return backlinks;
 }
+
+export interface UnlinkedMention {
+  sourceNoteId: string;
+  sourceTitle: string;
+  matchedText: string;
+  position: number;
+  snippet: string;
+}
+
+/**
+ * Finds plain-text mentions of `targetNote.title` in other notes that are NOT
+ * already wrapped inside [[...]] so users can link them with one click.
+ */
+export function findUnlinkedMentions(
+  targetNote: Pick<NoteDocument, 'id' | 'title'>,
+  allNotes: NoteDocument[]
+): UnlinkedMention[] {
+  const title = targetNote.title.normalize('NFC').trim();
+  if (title.length < 2) return [];
+
+  const titleLower = title.toLowerCase();
+  const mentions: UnlinkedMention[] = [];
+
+  for (const note of allNotes) {
+    if (note.id === targetNote.id) continue;
+    const contentNfc = note.content.normalize('NFC');
+    const contentLower = contentNfc.toLowerCase();
+
+    // Collect character ranges already inside [[...]]
+    const linkedRanges: Array<[number, number]> = [];
+    WIKILINK_REGEX.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = WIKILINK_REGEX.exec(contentNfc)) !== null) {
+      linkedRanges.push([m.index, m.index + m[0].length]);
+    }
+
+    let searchFrom = 0;
+    while (searchFrom < contentLower.length) {
+      const idx = contentLower.indexOf(titleLower, searchFrom);
+      if (idx === -1) break;
+      const end = idx + titleLower.length;
+      const insideLink = linkedRanges.some(([s, e]) => idx >= s && end <= e);
+      if (!insideLink) {
+        mentions.push({
+          sourceNoteId: note.id,
+          sourceTitle: note.title,
+          matchedText: contentNfc.slice(idx, end),
+          position: idx,
+          snippet: buildSnippet(contentNfc, idx, titleLower.length),
+        });
+        break; // One representative mention per note keeps the list clean
+      }
+      searchFrom = end;
+    }
+  }
+
+  return mentions;
+}
+

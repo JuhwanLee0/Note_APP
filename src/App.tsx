@@ -1,13 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  FileEdit,
   FilePlus2,
   FileText,
   FolderOpen,
+  Network,
   Search,
   Sparkles,
 } from 'lucide-react';
 import { NoteEditor } from './components/Editor/NoteEditor';
+import { GraphView } from './components/Graph/GraphView';
 import { QuickOpenModal } from './components/Modals/QuickOpenModal';
 import { BacklinksPanel } from './components/Sidebar/BacklinksPanel';
 import { useNoteStore } from './stores/noteStore';
@@ -27,11 +30,13 @@ export default function App() {
     createNote,
     updateActiveContent,
     openOrCreateWikiLink,
+    linkMentionInNote,
     applyTemplateToNewNote,
     setQuickOpenVisible,
   } = useNoteStore();
 
   const [showTemplates, setShowTemplates] = useState(false);
+  const [viewMode, setViewMode] = useState<'editor' | 'graph'>('editor');
 
   useEffect(() => {
     initVault();
@@ -44,7 +49,11 @@ export default function App() {
         setQuickOpenVisible(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
+        setViewMode('editor');
         createNote('새 노트');
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setViewMode((m) => (m === 'editor' ? 'graph' : 'editor'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -64,6 +73,18 @@ export default function App() {
           <div className="flex items-center gap-1">
             <button
               type="button"
+              onClick={() => setViewMode((m) => (m === 'editor' ? 'graph' : 'editor'))}
+              className={`rounded p-1.5 transition-colors ${
+                viewMode === 'graph'
+                  ? 'bg-indigo-500/20 text-indigo-300'
+                  : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'
+              }`}
+              title="그래프 뷰 전환 (Cmd+G)"
+            >
+              <Network className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => setShowTemplates((v) => !v)}
               className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-indigo-300"
               title="템플릿으로 새 노트"
@@ -72,7 +93,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => createNote('새 노트')}
+              onClick={() => {
+                setViewMode('editor');
+                createNote('새 노트');
+              }}
               className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
               title="새 노트 (Cmd+N)"
             >
@@ -111,6 +135,7 @@ export default function App() {
                   key={tpl.id}
                   type="button"
                   onClick={() => {
+                    setViewMode('editor');
                     applyTemplateToNewNote(tpl.id);
                     setShowTemplates(false);
                   }}
@@ -133,7 +158,10 @@ export default function App() {
               <button
                 key={n.id}
                 type="button"
-                onClick={() => selectNote(n.id)}
+                onClick={() => {
+                  selectNote(n.id);
+                  setViewMode('editor');
+                }}
                 className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
                   isActive
                     ? 'bg-indigo-500/20 font-medium text-indigo-200'
@@ -148,38 +176,79 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Center Editor */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-y-auto">
-        {activeNote ? (
-          <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-10 py-8">
-            <div className="mb-4 flex items-center justify-between text-xs text-zinc-500">
-              <span className="truncate">{activeNote.filePath}</span>
-              <span className="flex items-center gap-1.5 shrink-0">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                {isSaving
-                  ? '저장 중...'
-                  : lastSavedAt
-                  ? '로컬 저장됨'
-                  : '준비됨'}
-              </span>
+      {/* Center Area: Editor or Graph View */}
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex items-center justify-between border-b border-zinc-800/70 bg-zinc-950 px-6 py-2 text-xs">
+          <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('editor')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
+                viewMode === 'editor'
+                  ? 'bg-zinc-800 font-medium text-zinc-100'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <FileEdit className="h-3.5 w-3.5" />
+              <span>에디터</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('graph')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
+                viewMode === 'graph'
+                  ? 'bg-indigo-500/25 font-medium text-indigo-200'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Network className="h-3.5 w-3.5" />
+              <span>그래프 뷰</span>
+            </button>
+          </div>
+
+          <span className="flex items-center gap-1.5 text-zinc-500">
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+            {isSaving ? '저장 중...' : lastSavedAt ? '로컬 저장됨' : '준비됨'}
+          </span>
+        </div>
+
+        {viewMode === 'graph' ? (
+          <GraphView
+            notes={notes}
+            activeNoteId={activeNoteId}
+            onSelectNote={(id) => {
+              selectNote(id);
+              setViewMode('editor');
+            }}
+            onCreateNoteFromGhost={async (title) => {
+              await createNote(title);
+              setViewMode('editor');
+            }}
+          />
+        ) : activeNote ? (
+          <div className="flex-1 overflow-y-auto">
+            <div className="mx-auto flex w-full max-w-3xl flex-col px-10 py-7">
+              <div className="mb-2 truncate text-xs text-zinc-500">
+                {activeNote.filePath}
+              </div>
+
+              <input
+                value={activeNote.title}
+                onChange={(e) => updateActiveContent(activeNote.content, e.target.value)}
+                className="mb-4 bg-transparent text-3xl font-bold tracking-tight text-zinc-100 placeholder-zinc-600 focus:outline-none"
+                placeholder="노트 제목"
+              />
+
+              <NoteEditor
+                note={activeNote}
+                allNotes={notes}
+                templates={templates}
+                onSaveMarkdown={(md) => updateActiveContent(md)}
+                onClickWikiLink={(target) => {
+                  openOrCreateWikiLink(target);
+                }}
+              />
             </div>
-
-            <input
-              value={activeNote.title}
-              onChange={(e) => updateActiveContent(activeNote.content, e.target.value)}
-              className="mb-4 bg-transparent text-3xl font-bold tracking-tight text-zinc-100 placeholder-zinc-600 focus:outline-none"
-              placeholder="노트 제목"
-            />
-
-            <NoteEditor
-              note={activeNote}
-              allNotes={notes}
-              templates={templates}
-              onSaveMarkdown={(md) => updateActiveContent(md)}
-              onClickWikiLink={(target) => {
-                openOrCreateWikiLink(target);
-              }}
-            />
           </div>
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -197,9 +266,16 @@ export default function App() {
           activeNote={activeNote}
           allNotes={notes}
           backlinks={backlinks}
-          onSelectNote={selectNote}
+          onSelectNote={(id) => {
+            selectNote(id);
+            setViewMode('editor');
+          }}
           onOpenOrCreateLink={(target) => {
             openOrCreateWikiLink(target);
+            setViewMode('editor');
+          }}
+          onLinkMention={(sourceId, matchedText, targetTitle) => {
+            linkMentionInNote(sourceId, matchedText, targetTitle);
           }}
         />
       )}
@@ -208,9 +284,13 @@ export default function App() {
         open={quickOpenVisible}
         notes={notes}
         onClose={() => setQuickOpenVisible(false)}
-        onSelectNote={selectNote}
+        onSelectNote={(id) => {
+          selectNote(id);
+          setViewMode('editor');
+        }}
         onCreateNote={(title) => {
           createNote(title);
+          setViewMode('editor');
         }}
       />
     </div>

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeBacklinks,
   extractWikiLinks,
+  findUnlinkedMentions,
   resolveNoteByTarget,
 } from './wikiLinkParser';
 import type { NoteDocument } from '../../types';
@@ -61,5 +62,31 @@ describe('wikiLinkParser', () => {
 
     const resolved = resolveNoteByTarget(notes, '사역/전도팀 사역 계획');
     expect(resolved?.id).toBe('n2');
+  });
+
+  it('finds unlinked plain-text mentions while ignoring already linked ones', () => {
+    const notes: NoteDocument[] = [
+      {
+        id: 'n1',
+        filePath: '회의록.md',
+        title: '주간 회의록',
+        content: '오늘 기도제목 나눴음. [[이미 연결된 기도제목]]은 제외.',
+        contentHash: 'a',
+        updatedAt: 1,
+      },
+      {
+        id: 'n2',
+        filePath: '기도제목.md',
+        title: '기도제목',
+        content: '내용',
+        contentHash: 'b',
+        updatedAt: 2,
+      },
+    ];
+
+    const mentions = findUnlinkedMentions(notes[1], notes);
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0].sourceNoteId).toBe('n1');
+    expect(mentions[0].matchedText).toBe('기도제목');
   });
 });
