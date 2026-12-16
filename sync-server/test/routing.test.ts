@@ -374,27 +374,64 @@ describe("worker routing and permission enforcement", () => {
     expect(invalidSha.status).toBe(400);
   });
 
-  it("allows query token ONLY for WebSocket upgrades and rejects it for HTTP", async () => {
+  it("[High 06] rejects long-lived ?token= in WS URL and enforces single-use short-lived ?ticket=", async () => {
     const { env, secret } = setupEnv();
     const aliceHeaders = await authHeader("alice", secret);
     const rawToken = aliceHeaders.Authorization.replace(/^Bearer\s+/i, "");
 
-    // Non-WebSocket HTTP request with ?token=... only must be rejected
+    // Non-WebSocket HTTP request with ?token=... must be rejected
     const httpAttempt = await handleRequest(
       new Request(`https://sync.test/spaces/space-a/folders?token=${encodeURIComponent(rawToken)}`),
       env,
     );
     expect(httpAttempt.status).toBe(401);
 
-    // WebSocket upgrade request with ?token=... succeeds and forwards to DO
-    const wsRes = await handleRequest(
+    // Long-lived ?token=... in WebSocket URL must ALSO be rejected!
+    const rawWsTokenAttempt = await handleRequest(
       new Request(
         `https://sync.test/spaces/space-a/folders/folder-a/documents/doc-ws/ws?token=${encodeURIComponent(rawToken)}`,
         { headers: { Upgrade: "websocket" } },
       ),
       env,
     );
-    expect(wsRes.status).toBe(200);
+    expect(rawWsTokenAttempt.status).toBe(401);
+
+    // Exchange Bearer header for a short-lived one-time WS ticket
+    const ticketRes = await handleRequest(
+      new Request(
+        "https://sync.test/spaces/space-a/folders/folder-a/documents/doc-ws/ws-ticket",
+        { method: "POST", headers: aliceHeaders },
+      ),
+      env,
+    );
+    expect(ticketRes.status).toBe(200);
+    const ticketBody = (await ticketRes.json()) as {
+      ticket: string;
+      expiresAt: number;
+      role: string;
+    };
+    expect(ticketBody.ticket).toBeTruthy();
+    expect(ticketBody.role).toBe("editor");
+
+    // Ticket works ONCE for the exact scoped document
+    const firstUpgrade = await handleRequest(
+      new Request(
+        `https://sync.test/spaces/space-a/folders/folder-a/documents/doc-ws/ws?ticket=${encodeURIComponent(ticketBody.ticket)}`,
+        { headers: { Upgrade: "websocket" } },
+      ),
+      env,
+    );
+    expect(firstUpgrade.status).toBe(200);
+
+    // Replaying the same one-time ticket MUST be rejected (401)!
+    const replayUpgrade = await handleRequest(
+      new Request(
+        `https://sync.test/spaces/space-a/folders/folder-a/documents/doc-ws/ws?ticket=${encodeURIComponent(ticketBody.ticket)}`,
+        { headers: { Upgrade: "websocket" } },
+      ),
+      env,
+    );
+    expect(replayUpgrade.status).toBe(401);
   });
 
   it("publishes read-only pages for writers and serves XSS-safe public HTML", async () => {

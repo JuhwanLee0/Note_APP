@@ -28,6 +28,7 @@ import {
   WikiLinkExtension,
   preprocessWikiLinksForEditor,
 } from './WikiLinkExtension';
+import { MarkdownImageExtension } from './MarkdownImageExtension';
 import { renderTemplate, type NoteTemplate } from '../../features/templates/templateEngine';
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import { useNoteStore } from '../../stores/noteStore';
@@ -37,8 +38,9 @@ interface NoteEditorProps {
   note: NoteDocument;
   allNotes: NoteDocument[];
   templates: NoteTemplate[];
-  onSaveMarkdown: (markdown: string) => void;
+  onSaveMarkdown: (markdown: string, noteId: string) => Promise<void> | void;
   onClickWikiLink: (targetText: string) => void;
+  onRegisterFlush?: (flusher: (() => Promise<void>) | null) => void;
 }
 
 interface SlashCommandItem {
@@ -56,10 +58,34 @@ export function NoteEditor({
   templates,
   onSaveMarkdown,
   onClickWikiLink,
+  onRegisterFlush,
 }: NoteEditorProps) {
   const isComposingRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
+  const activeNoteIdRef = useRef<string>(note.id);
+  const isHydratingRef = useRef<boolean>(false);
+  const pendingSaveRef = useRef<{ noteId: string; markdown: string } | null>(null);
+  const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
+  const onSaveMarkdownRef = useRef(onSaveMarkdown);
+  onSaveMarkdownRef.current = onSaveMarkdown;
+
+  const flushPendingSave = useCallback((): Promise<void> => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) {
+      return inFlightSaveRef.current;
+    }
+    pendingSaveRef.current = null;
+    const nextPromise = inFlightSaveRef.current
+      .catch(() => undefined)
+      .then(() => Promise.resolve(onSaveMarkdownRef.current(pending.markdown, pending.noteId)));
+    inFlightSaveRef.current = nextPromise;
+    return nextPromise;
+  }, []);
 
   const [slashMenu, setSlashMenu] = useState<{
     open: boolean;
@@ -106,6 +132,7 @@ export function NoteEditor({
         transformPastedText: true,
         transformCopiedText: true,
       }),
+      MarkdownImageExtension,
       WikiLinkExtension.configure({
         onClickLink: onClickWikiLink,
       }),
@@ -171,6 +198,9 @@ export function NoteEditor({
       });
     },
     onUpdate: ({ editor: ed }) => {
+      // Issue 09 Fix: Programmatic document hydration must never trigger auto-save.
+      if (isHydratingRef.current) return;
+
       const { selection } = ed.state;
       const { $from } = selection;
       const textBefore = $from.parent.textBetween(
@@ -212,16 +242,37 @@ export function NoteEditor({
         setSlashMenu((prev) => (prev.open ? { ...prev, open: false } : prev));
       }
 
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      // Issue 08 Fix: Capture (noteId, markdown) snapshot at edit time so note/view
+      // switches never save into the wrong note or lose the final edit.
+      const storage = ed.storage as unknown as {
+        markdown?: { getMarkdown: () => string };
+      };
+      const md = storage.markdown?.getMarkdown() ?? ed.getText();
+      pendingSaveRef.current = {
+        noteId: activeNoteIdRef.current,
+        markdown: md,
+      };
+
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
-        const storage = ed.storage as unknown as {
-          markdown?: { getMarkdown: () => string };
-        };
-        const md = storage.markdown?.getMarkdown() ?? ed.getText();
-        onSaveMarkdown(md);
+        saveTimerRef.current = null;
+        void flushPendingSave();
       }, 220);
     },
   });
+
+  // Register flush callback with parent (App) and window beforeunload
+  useEffect(() => {
+    onRegisterFlush?.(flushPendingSave);
+    const handleBeforeUnload = () => {
+      void flushPendingSave();
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      onRegisterFlush?.(null);
+    };
+  }, [flushPendingSave, onRegisterFlush]);
 
   // Sync editor when switching notes or when external action (e.g. unlinked mention click) updates content
   useEffect(() => {
@@ -231,21 +282,41 @@ export function NoteEditor({
     };
     const currentMd = storage.markdown?.getMarkdown() ?? '';
     if (lastLoadedNoteIdRef.current !== note.id) {
+      // Flush any unsaved snapshot belonging to the previous note before switching
+      if (pendingSaveRef.current && pendingSaveRef.current.noteId !== note.id) {
+        void flushPendingSave();
+      }
       lastLoadedNoteIdRef.current = note.id;
-      editor.commands.setContent(preprocessWikiLinksForEditor(note.content));
+      activeNoteIdRef.current = note.id;
+      isHydratingRef.current = true;
+      try {
+        editor.commands.setContent(preprocessWikiLinksForEditor(note.content), {
+          emitUpdate: false,
+        });
+      } finally {
+        isHydratingRef.current = false;
+      }
       setSlashMenu((prev) => ({ ...prev, open: false }));
       setWikiMenu((prev) => ({ ...prev, open: false }));
       setSelectionBar((prev) => ({ ...prev, visible: false }));
     } else if (!editor.isFocused && currentMd.trim() !== note.content.trim()) {
-      editor.commands.setContent(preprocessWikiLinksForEditor(note.content));
+      isHydratingRef.current = true;
+      try {
+        editor.commands.setContent(preprocessWikiLinksForEditor(note.content), {
+          emitUpdate: false,
+        });
+      } finally {
+        isHydratingRef.current = false;
+      }
     }
-  }, [editor, note.id, note.content]);
+  }, [editor, flushPendingSave, note.id, note.content]);
 
+  // Issue 08 Fix: Flush pending save on unmount (e.g., switching to Graph/Table/Kanban/Calendar)
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      void flushPendingSave();
     };
-  }, []);
+  }, [flushPendingSave]);
 
   const slashItems = useMemo<SlashCommandItem[]>(() => {
     if (!editor) return [];

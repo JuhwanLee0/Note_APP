@@ -29,12 +29,60 @@ export function decodeFrame(
   return { tag, payload: bytes.subarray(1) };
 }
 
+export function redactUrlSecrets(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const key of ['token', 'ticket', 'auth', 'authorization']) {
+      if (parsed.searchParams.has(key)) {
+        parsed.searchParams.set(key, '[REDACTED]');
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/([?&](?:token|ticket|auth)=)[^&]+/gi, '$1[REDACTED]');
+  }
+}
+
+/**
+ * Issue 06 Fix: Exchanges a long-lived Bearer token (sent ONLY in the
+ * Authorization header) for a short-lived, single-use WebSocket ticket so the
+ * Bearer token never appears in WebSocket URLs or access logs.
+ */
+export async function requestWsTicket(params: {
+  serverUrl: string;
+  spaceId: string;
+  folderId: string;
+  docId: string;
+  authToken: string;
+}): Promise<{ ticket: string; expiresAt: number; role: 'reader' | 'editor' | 'admin' }> {
+  const base = params.serverUrl.trim().replace(/\/+$/, '');
+  const endpoint = `${base}/spaces/${encodeURIComponent(
+    params.spaceId
+  )}/folders/${encodeURIComponent(params.folderId)}/documents/${encodeURIComponent(
+    params.docId
+  )}/ws-ticket`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.authToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`WebSocket ticket request failed (HTTP ${res.status})`);
+  }
+  return (await res.json()) as {
+    ticket: string;
+    expiresAt: number;
+    role: 'reader' | 'editor' | 'admin';
+  };
+}
+
 export function buildWsUrl(params: {
   serverUrl: string;
   spaceId: string;
   folderId: string;
   docId: string;
-  token: string;
+  ticket?: string;
 }): string {
   const base = params.serverUrl.trim().replace(/\/+$/, '');
   const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
@@ -43,8 +91,8 @@ export function buildWsUrl(params: {
       params.folderId
     )}/documents/${encodeURIComponent(params.docId)}/ws`
   );
-  if (params.token) {
-    url.searchParams.set('token', params.token);
+  if (params.ticket) {
+    url.searchParams.set('ticket', params.ticket);
   }
   return url.toString();
 }
@@ -101,6 +149,7 @@ function docHasHistory(doc: Y.Doc): boolean {
 export interface YjsSessionOptions {
   vaultId?: string;
   noteId: string;
+  readOnly?: boolean;
   persistedState?: Uint8Array | null;
   pendingDiskContent?: string | null;
   lastExportedHash?: string | null;
@@ -127,6 +176,7 @@ export class YjsNoteSession {
   divergedBootstrapContent: string | null = null;
 
   private initialized = false;
+  private readOnly = false;
   private pendingBootstrapContent: string | null = null;
   private disposed = false;
   private socket: WebSocket | null = null;
@@ -147,6 +197,7 @@ export class YjsNoteSession {
 
     this.vaultId = opts.vaultId ?? 'default';
     this.noteId = opts.noteId;
+    this.readOnly = opts.readOnly === true;
     this.doc = new Y.Doc();
     this.lastExportedHash = opts.lastExportedHash ?? null;
     this.onPersist = opts.onPersist;
@@ -169,6 +220,14 @@ export class YjsNoteSession {
 
   get isInitialized(): boolean {
     return this.initialized;
+  }
+
+  get isReadOnly(): boolean {
+    return this.readOnly;
+  }
+
+  setReadOnly(readOnly: boolean): void {
+    this.readOnly = readOnly;
   }
 
   encodePersistedState(): Uint8Array {
@@ -222,7 +281,7 @@ export class YjsNoteSession {
   }
 
   applyLocalContent(nextContent: string): Uint8Array | null {
-    if (this.disposed) return null;
+    if (this.disposed || this.readOnly) return null;
 
     // If uninitialized and offline, user explicitly edited the note locally
     if (!this.initialized && !docHasHistory(this.doc)) {
@@ -271,7 +330,7 @@ export class YjsNoteSession {
   }
 
   applyLocalMetadata(patch: YjsMetadataPatch): Uint8Array | null {
-    if (this.disposed) return null;
+    if (this.disposed || this.readOnly) return null;
     let capturedUpdate: Uint8Array | null = null;
     const listener = (update: Uint8Array, origin: unknown) => {
       if (origin === 'local') capturedUpdate = update;
@@ -308,6 +367,10 @@ export class YjsNoteSession {
     if (!frame) return null;
 
     if (frame.tag === TAG_SYNC_STEP1) {
+      // Issue 11 Fix: Read-only clients NEVER reply with SYNC_STEP2 writes.
+      if (this.readOnly) {
+        return null;
+      }
       // If server already has CRDT history and we had no persisted Yjs lineage,
       // do NOT bootstrap local markdown as a duplicate insert!
       if (!this.initialized && hasAnyStateVectorEntries(frame.payload)) {
@@ -341,6 +404,13 @@ export class YjsNoteSession {
           this.divergedBootstrapContent = null;
         }
         this.onPersist?.(this.encodePersistedState(), this.lastExportedHash);
+        return null;
+      }
+
+      // Issue 11 Fix: Read-only sessions never bootstrap writes to an empty server room.
+      if (this.readOnly) {
+        this.pendingBootstrapContent = null;
+        this.initialized = true;
         return null;
       }
 
@@ -387,7 +457,8 @@ export class YjsNoteSession {
     serverUrl: string;
     spaceId: string;
     folderId: string;
-    token: string;
+    ticket: string;
+    readOnly?: boolean;
     onRemoteChange: (
       content: string,
       meta: YjsMetadataPatch,
@@ -397,7 +468,10 @@ export class YjsNoteSession {
   }): void {
     if (this.disposed) return;
     this.disconnect();
-    if (!params.token || !params.spaceId || typeof WebSocket === 'undefined') return;
+    if (!params.ticket || !params.spaceId || typeof WebSocket === 'undefined') return;
+    if (params.readOnly !== undefined) {
+      this.readOnly = params.readOnly;
+    }
 
     params.onStatusChange?.('connecting');
     const url = buildWsUrl({
@@ -405,7 +479,7 @@ export class YjsNoteSession {
       spaceId: params.spaceId,
       folderId: params.folderId,
       docId: this.noteId,
-      token: params.token,
+      ticket: params.ticket,
     });
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
@@ -421,17 +495,27 @@ export class YjsNoteSession {
         return;
       }
       params.onStatusChange?.('synced');
+      // Both editors and readers may send STEP1 to pull deltas from server;
+      // server only sends STEP1 to writers and sends STEP2 directly to readers.
       ws.send(this.createStep1Frame());
     };
 
     ws.onmessage = (ev) => {
       if (this.disposed || this.socket !== ws) return;
       if (typeof ev.data === 'string') return;
+      const frame = decodeFrame(ev.data as ArrayBuffer);
       const reply = this.handleRemoteFrame(ev.data as ArrayBuffer);
-      if (reply && !this.disposed && ws.readyState === WebSocket.OPEN) {
+      if (reply && !this.disposed && !this.readOnly && ws.readyState === WebSocket.OPEN) {
         ws.send(reply);
       }
-      if (!this.disposed && this.initialized) {
+      // Issue 12 Fix: Deliver remote state (including empty string `""` and metadata changes)
+      // whenever a remote STEP2 or UPDATE frame arrives.
+      if (
+        !this.disposed &&
+        this.initialized &&
+        frame &&
+        (frame.tag === TAG_SYNC_STEP2 || frame.tag === TAG_UPDATE)
+      ) {
         const diverged = this.divergedBootstrapContent;
         this.divergedBootstrapContent = null;
         params.onRemoteChange(this.getContent(), this.getMetadata(), diverged);

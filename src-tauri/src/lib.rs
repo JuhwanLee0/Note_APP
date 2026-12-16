@@ -1,4 +1,5 @@
 pub mod clipper;
+pub mod credentials;
 pub mod db;
 pub mod ocr;
 pub mod vault;
@@ -6,14 +7,21 @@ pub mod vault;
 use std::path::Path;
 use std::sync::Mutex;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use vault::attachments::{AttachmentRecord, SaveAttachmentPayload};
 use vault::watcher::VaultWatcher;
 use vault::{
     BacklinkItem, CreateNotePayload, NoteDocument, NoteMeta, NoteMetadataRecord, RenameNoteResult,
-    SaveNotePayload, SaveNoteResult, SaveYjsStatePayload, SearchResult, UpdateNoteMetadataPayload,
-    VaultInfo, VaultState, YjsPersistedState,
+    SaveNotePayload, SaveNoteResult, SaveYjsStatePayload, SearchResult, SyncPathsResult,
+    UpdateNoteMetadataPayload, VaultInfo, VaultState, YjsPersistedState,
 };
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultChangedPayload {
+    paths: Vec<String>,
+}
 
 #[derive(Default)]
 pub struct AppState {
@@ -54,8 +62,8 @@ fn open_vault(
         *guard = Some(opened);
     }
 
-    if let Ok(watcher) = VaultWatcher::start(&watcher_root, move || {
-        let _ = app.emit("vault:changed", ());
+    if let Ok(watcher) = VaultWatcher::start(&watcher_root, move |paths| {
+        let _ = app.emit("vault:changed", VaultChangedPayload { paths });
     }) {
         if let Ok(mut w_guard) = state.watcher.lock() {
             *w_guard = Some(watcher);
@@ -184,6 +192,26 @@ fn save_yjs_state(
 }
 
 #[tauri::command]
+fn sync_paths(paths: Vec<String>, state: State<'_, AppState>) -> Result<SyncPathsResult, String> {
+    with_vault(&state, |vault| vault.sync_paths(&paths))
+}
+
+#[tauri::command]
+fn store_auth_token(account: String, token: String) -> Result<(), String> {
+    credentials::store_auth_token(&account, &token)
+}
+
+#[tauri::command]
+fn load_auth_token(account: String) -> Result<Option<String>, String> {
+    credentials::load_auth_token(&account)
+}
+
+#[tauri::command]
+fn delete_auth_token(account: String) -> Result<(), String> {
+    credentials::delete_auth_token(&account)
+}
+
+#[tauri::command]
 fn fetch_url_html(url: String) -> Result<String, String> {
     clipper::fetch_url_html(&url)
 }
@@ -210,6 +238,10 @@ pub fn run() {
             rename_note,
             load_yjs_state,
             save_yjs_state,
+            sync_paths,
+            store_auth_token,
+            load_auth_token,
+            delete_auth_token,
             fetch_url_html,
         ])
         .run(tauri::generate_context!())

@@ -72,10 +72,20 @@ export class YjsRoom {
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(state);
 
-    this.safeSend(
-      server,
-      encodeMessage(TAG_SYNC_STEP1, Y.encodeStateVector(this.doc)),
-    );
+    // Issue 11 Fix: Separate read-only handshake so the server NEVER asks a
+    // read-only client for SYNC_STEP2 writes (which would close the socket with 1008).
+    // Readers receive server state unidirectionally via SYNC_STEP2.
+    if (state.canWrite) {
+      this.safeSend(
+        server,
+        encodeMessage(TAG_SYNC_STEP1, Y.encodeStateVector(this.doc)),
+      );
+    } else {
+      this.safeSend(
+        server,
+        encodeMessage(TAG_SYNC_STEP2, Y.encodeStateAsUpdate(this.doc)),
+      );
+    }
 
     return new Response(null, { status: 101, webSocket: client });
   }

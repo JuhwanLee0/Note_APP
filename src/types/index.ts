@@ -39,6 +39,12 @@ export interface NoteMetadataRecord {
   assignee: string | null;
   tags: string[];
   updatedAt: number;
+  contentHash: string;
+}
+
+export interface SyncPathsResult {
+  updated: NoteDocument[];
+  removedPaths: string[];
 }
 
 export interface CreateNotePayload {

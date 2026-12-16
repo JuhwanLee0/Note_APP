@@ -1,9 +1,12 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::vault::frontmatter::relative_path;
 
 pub struct VaultWatcher {
     stop_tx: Option<mpsc::Sender<()>>,
@@ -11,21 +14,34 @@ pub struct VaultWatcher {
 }
 
 impl VaultWatcher {
+    /// Issue 13 Fix: Collects changed relative vault paths across the debounce
+    /// window and delivers only the affected paths to `on_change`.
     pub fn start<F>(root: &Path, on_change: F) -> Result<Self, notify::Error>
     where
-        F: Fn() + Send + 'static,
+        F: Fn(Vec<String>) + Send + 'static,
     {
-        let (event_tx, event_rx) = mpsc::channel::<()>();
+        let root_buf: PathBuf = root.to_path_buf();
+        let (event_tx, event_rx) = mpsc::channel::<Vec<String>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
+        let root_for_cb = root_buf.clone();
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, notify::Error>| {
                 let Ok(event) = res else { return };
                 match event.kind {
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
-                        let relevant = event.paths.iter().any(|p| is_relevant_vault_path(p));
-                        if relevant {
-                            let _ = event_tx.send(());
+                        let mut rels = Vec::new();
+                        for p in &event.paths {
+                            if !is_relevant_vault_path(p) {
+                                continue;
+                            }
+                            let rel = relative_path(&root_for_cb, p);
+                            if !rel.is_empty() && !rel.starts_with("..") {
+                                rels.push(rel);
+                            }
+                        }
+                        if !rels.is_empty() {
+                            let _ = event_tx.send(rels);
                         }
                     }
                     _ => {}
@@ -39,6 +55,7 @@ impl VaultWatcher {
         thread::spawn(move || {
             let debounce = Duration::from_millis(160);
             let mut pending_since: Option<Instant> = None;
+            let mut pending_paths: HashSet<String> = HashSet::new();
 
             loop {
                 if stop_rx.try_recv().is_ok() {
@@ -46,14 +63,21 @@ impl VaultWatcher {
                 }
 
                 match event_rx.recv_timeout(Duration::from_millis(60)) {
-                    Ok(()) => {
+                    Ok(paths) => {
+                        for p in paths {
+                            pending_paths.insert(p);
+                        }
                         pending_since = Some(Instant::now());
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(since) = pending_since {
                             if since.elapsed() >= debounce {
                                 pending_since = None;
-                                on_change();
+                                let mut batch: Vec<String> = pending_paths.drain().collect();
+                                batch.sort();
+                                if !batch.is_empty() {
+                                    on_change(batch);
+                                }
                             }
                         }
                     }

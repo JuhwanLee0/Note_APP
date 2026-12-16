@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Calendar,
@@ -36,12 +36,17 @@ import { BacklinksPanel } from './components/Sidebar/BacklinksPanel';
 import { deriveFolderPath } from './features/database/frontmatterProps';
 import { useFolderSyncStore } from './features/sync/folderSyncStore';
 import { isTauriEnv } from './lib/vaultAdapter';
-import { useNoteStore } from './stores/noteStore';
+import {
+  flushPendingEditorSave,
+  registerEditorFlusher,
+  useNoteStore,
+} from './stores/noteStore';
 
 type ViewMode = 'editor' | 'table' | 'kanban' | 'calendar' | 'graph';
 
 export default function App() {
   const {
+    vaultId,
     vaultPath,
     vaultReady,
     notes,
@@ -56,12 +61,13 @@ export default function App() {
     conflictMessage,
     quickOpenVisible,
     initVault,
-    refreshIndexState,
+    refreshChangedPaths,
     chooseVaultFolder,
     setSelectedFolder,
     clearConflict,
     selectNote,
     createNote,
+    saveNoteContent,
     updateActiveContent,
     updateMetadata,
     renameActiveNote,
@@ -84,6 +90,21 @@ export default function App() {
     getFolderConfig,
     openSyncModal,
   } = useFolderSyncStore();
+  void syncFolders;
+
+  const switchViewMode = useCallback(async (nextMode: ViewMode) => {
+    await flushPendingEditorSave();
+    setViewMode(nextMode);
+  }, []);
+
+  const handleSelectNote = useCallback(
+    async (noteId: string, openEditor = false) => {
+      await flushPendingEditorSave();
+      selectNote(noteId);
+      if (openEditor) setViewMode('editor');
+    },
+    [selectNote]
+  );
 
   useEffect(() => {
     initVault();
@@ -92,15 +113,16 @@ export default function App() {
   useEffect(() => {
     if (!isTauriEnv()) return;
     let unlisten: (() => void) | undefined;
-    listen('vault:changed', () => {
-      refreshIndexState();
+    listen<{ paths?: string[] } | null>('vault:changed', (event) => {
+      const paths = event.payload?.paths ?? [];
+      void refreshChangedPaths(paths);
     }).then((fn) => {
       unlisten = fn;
     });
     return () => {
       unlisten?.();
     };
-  }, [refreshIndexState]);
+  }, [refreshChangedPaths]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -112,16 +134,19 @@ export default function App() {
         setQuickCaptureOpen(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        setViewMode('editor');
-        createNote('새 노트');
+        void (async () => {
+          await flushPendingEditorSave();
+          setViewMode('editor');
+          await createNote('새 노트');
+        })();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
         e.preventDefault();
-        setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'));
+        void switchViewMode(viewMode === 'graph' ? 'editor' : 'graph');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [createNote, setQuickOpenVisible]);
+  }, [createNote, setQuickOpenVisible, switchViewMode, viewMode]);
 
   const filteredNotes = useMemo(() => {
     if (!selectedFolder) return notes;
@@ -162,7 +187,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'))}
+              onClick={() => void switchViewMode(viewMode === 'graph' ? 'editor' : 'graph')}
               className={`rounded p-1.5 transition-colors ${
                 viewMode === 'graph'
                   ? 'bg-indigo-500/20 text-indigo-300'
@@ -183,8 +208,11 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setViewMode('editor');
-                createNote('새 노트');
+                void (async () => {
+                  await flushPendingEditorSave();
+                  setViewMode('editor');
+                  await createNote('새 노트');
+                })();
               }}
               className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
               title="새 노트 (Cmd+N)"
@@ -262,7 +290,7 @@ export default function App() {
                 <span>전체 노트</span>
               </button>
               {folders.map((folder) => {
-                const syncCfg = syncFolders[folder] ?? getFolderConfig(folder);
+                const syncCfg = getFolderConfig(folder, vaultId);
                 const SyncIcon =
                   syncCfg.syncMode === 'cloud_shared'
                     ? Users
@@ -313,8 +341,7 @@ export default function App() {
                 key={n.id}
                 type="button"
                 onClick={() => {
-                  selectNote(n.id);
-                  setViewMode('editor');
+                  void handleSelectNote(n.id, true);
                 }}
                 className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
                   isActive
@@ -346,7 +373,7 @@ export default function App() {
               <button
                 key={mode}
                 type="button"
-                onClick={() => setViewMode(mode)}
+                onClick={() => void switchViewMode(mode)}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
                   viewMode === mode
                     ? 'bg-indigo-500/25 font-medium text-indigo-200'
@@ -496,9 +523,13 @@ export default function App() {
                 note={activeNote}
                 allNotes={notes}
                 templates={templates}
-                onSaveMarkdown={(md) => updateActiveContent(md)}
+                onSaveMarkdown={(md, noteId) => saveNoteContent(noteId, md)}
+                onRegisterFlush={registerEditorFlusher}
                 onClickWikiLink={(target) => {
-                  openOrCreateWikiLink(target);
+                  void (async () => {
+                    await flushPendingEditorSave();
+                    await openOrCreateWikiLink(target);
+                  })();
                 }}
               />
             </div>

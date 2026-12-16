@@ -7,6 +7,7 @@ import {
   decodeFrame,
   detectExternalDiskConflict,
   encodeFrame,
+  redactUrlSecrets,
   TAG_SYNC_STEP1,
   TAG_SYNC_STEP2,
   TAG_UPDATE,
@@ -183,16 +184,72 @@ describe('yjsBridge', () => {
     });
   });
 
-  it('builds ws/wss URLs with query token for WebView WebSockets', () => {
+  it('[High 06] builds ws/wss URLs with one-time ticket (never bearer token) and redacts secrets', () => {
     const url = buildWsUrl({
       serverUrl: 'https://sync.linknote.org/',
       spaceId: 'mission',
       folderId: '회의록',
       docId: 'doc-1',
-      token: 'tok.123',
+      ticket: 'one-time-ticket.sig',
     });
     expect(url).toContain('wss://sync.linknote.org/spaces/mission/folders/');
-    expect(url).toContain('token=tok.123');
+    expect(url).toContain('ticket=one-time-ticket.sig');
+    expect(url).not.toContain('token=');
+
+    const redacted = redactUrlSecrets(url);
+    expect(redacted).not.toContain('one-time-ticket.sig');
+    expect(redacted).toContain('ticket=%5BREDACTED%5D');
+  });
+
+  it('[High 11] read-only YjsNoteSession never replies with STEP2 or bootstrap writes on server frames', () => {
+    const serverDoc = new Y.Doc();
+    serverDoc.getText('content').insert(0, '공유 공지사항');
+
+    const reader = new YjsNoteSession({
+      vaultId: 'vault-r',
+      noteId: 'doc-ro',
+      readOnly: true,
+      pendingDiskContent: '로컬 초안',
+    });
+
+    // Even if a server sends STEP1, read-only client MUST NOT reply with STEP2
+    const step1 = encodeFrame(TAG_SYNC_STEP1, Y.encodeStateVector(serverDoc));
+    expect(reader.handleRemoteFrame(step1)).toBeNull();
+
+    // Unidirectional server STEP2 populates reader cleanly without emitting UPDATE
+    const step2 = encodeFrame(TAG_SYNC_STEP2, Y.encodeStateAsUpdate(serverDoc));
+    expect(reader.handleRemoteFrame(step2)).toBeNull();
+    expect(reader.getContent()).toBe('공유 공지사항');
+    expect(reader.applyLocalContent('쓰기 시도')).toBeNull();
+    expect(reader.applyLocalMetadata({ status: '완료' })).toBeNull();
+  });
+
+  it('[High 12] handles remote full-document deletion to empty string "" and remote metadata updates', () => {
+    const editor = new YjsNoteSession({ noteId: 'doc-del' });
+    editor.bootstrapBrandNewNote('기존 본문 내용');
+    const peer = new YjsNoteSession({ noteId: 'doc-del' });
+
+    const step2 = editor.handleRemoteFrame(peer.createStep1Frame())!;
+    peer.handleRemoteFrame(step2);
+    expect(peer.getContent()).toBe('기존 본문 내용');
+
+    // Editor deletes entire body to "" and updates metadata
+    const delUpdate = editor.applyLocalContent('')!;
+    const metaUpdate = editor.applyLocalMetadata({
+      status: '완료',
+      assignee: '이간사',
+      dueDate: null,
+    })!;
+
+    peer.handleRemoteFrame(encodeFrame(TAG_UPDATE, delUpdate));
+    peer.handleRemoteFrame(encodeFrame(TAG_UPDATE, metaUpdate));
+
+    expect(peer.getContent()).toBe('');
+    expect(peer.getMetadata()).toMatchObject({
+      status: '완료',
+      assignee: '이간사',
+      dueDate: null,
+    });
   });
 
   it('[Medium 17] bounds sessions with LRU eviction, persists state, and destroys Y.Doc on eviction/deactivation', () => {

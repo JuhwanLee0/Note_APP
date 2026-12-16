@@ -144,6 +144,43 @@ pub fn upsert_note_with_frontmatter(
     body: &str,
     fm: &Frontmatter,
 ) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction()?;
+    upsert_note_in_tx(&tx, meta, body, fm)?;
+    resolve_all_links(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Issue 13 Fix: Single-transaction batch upsert/delete with ONE link resolution at the end.
+pub fn upsert_notes_batch(
+    conn: &mut Connection,
+    upserts: &[(NoteMeta, String, Frontmatter)],
+    removed_paths: &[String],
+) -> Result<(), rusqlite::Error> {
+    if upserts.is_empty() && removed_paths.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for path in removed_paths {
+        remove_note_by_path_in_tx(&tx, path)?;
+    }
+    for (meta, body, fm) in upserts {
+        upsert_note_in_tx(&tx, meta, body, fm)?;
+    }
+    resolve_all_links(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Issue 14 Fix: Uses SQLite UPSERT (`ON CONFLICT(id) DO UPDATE`) so existing note IDs are
+/// preserved and `attachments.note_id` (`ON DELETE SET NULL`) is never wiped on read/save/reindex.
+/// Also re-links any previously orphaned attachments (`note_id IS NULL`) referenced in Markdown.
+fn upsert_note_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    meta: &NoteMeta,
+    body: &str,
+    fm: &Frontmatter,
+) -> Result<(), rusqlite::Error> {
     let title = normalize_nfc(&meta.title);
     let normalized_body = normalize_nfc(body);
     let links = extract_wikilinks(body);
@@ -151,52 +188,62 @@ pub fn upsert_note_with_frontmatter(
     let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
     let folder_path = derive_folder_path(&meta.file_path);
 
-    let tx = conn.transaction()?;
+    // If a DIFFERENT note ID previously held this file_path (e.g. external replacement),
+    // preserve its attachment links and clear the conflicting path row before UPSERT.
+    let conflicting_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM notes WHERE file_path = ?1 AND id != ?2",
+            params![meta.file_path, meta.id],
+            |row| row.get(0),
+        )
+        .optional()?;
 
-    let mut old_ids_stmt =
-        tx.prepare("SELECT id FROM notes WHERE file_path = ?1 OR id = ?2")?;
-    let old_ids: Vec<String> = old_ids_stmt
-        .query_map(params![meta.file_path, meta.id], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(old_ids_stmt);
-
+    let mut migrated_attachment_ids: Vec<String> = Vec::new();
     let mut existing_ocr = String::new();
-    for old_id in &old_ids {
-        if existing_ocr.is_empty() {
-            if let Ok(Some(ocr)) = tx
-                .query_row(
-                    "SELECT ocr_text FROM notes_fts WHERE note_id = ?1",
-                    params![old_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-            {
-                existing_ocr = ocr;
-            }
+
+    if let Some(old_id) = conflicting_id.as_deref() {
+        let mut att_ids_stmt = tx.prepare("SELECT id FROM attachments WHERE note_id = ?1")?;
+        migrated_attachment_ids = att_ids_stmt
+            .query_map(params![old_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(att_ids_stmt);
+
+        if let Ok(Some(ocr)) = tx
+            .query_row(
+                "SELECT ocr_text FROM notes_fts WHERE note_id = ?1",
+                params![old_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            existing_ocr = ocr;
         }
         tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![old_id])?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", params![old_id])?;
     }
 
-    // Also re-aggregate any OCR text from attachments linked to this note ID
     if existing_ocr.is_empty() {
-        let mut att_stmt = tx.prepare(
-            "SELECT ocr_text FROM attachments WHERE note_id = ?1 AND ocr_text != ''",
-        )?;
-        let texts: Vec<String> = att_stmt
-            .query_map(params![meta.id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(att_stmt);
-        existing_ocr = texts.join("\n");
+        if let Ok(Some(ocr)) = tx
+            .query_row(
+                "SELECT ocr_text FROM notes_fts WHERE note_id = ?1",
+                params![meta.id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            existing_ocr = ocr;
+        }
     }
 
-    tx.execute(
-        "DELETE FROM notes WHERE file_path = ?1 OR id = ?2",
-        params![meta.file_path, meta.id],
-    )?;
-
+    // UPSERT `notes` in-place so `attachments.note_id` FK is NEVER set to NULL!
     tx.execute(
         "INSERT INTO notes (id, file_path, title, content_hash, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+            file_path = excluded.file_path,
+            title = excluded.title,
+            content_hash = excluded.content_hash,
+            updated_at = excluded.updated_at",
         params![
             meta.id,
             meta.file_path,
@@ -206,6 +253,32 @@ pub fn upsert_note_with_frontmatter(
         ],
     )?;
 
+    // Re-attach any attachments migrated from a conflicting old_id at the same file_path.
+    for att_id in &migrated_attachment_ids {
+        tx.execute(
+            "UPDATE attachments SET note_id = ?1 WHERE id = ?2",
+            params![meta.id, att_id],
+        )?;
+    }
+
+    // Issue 14 Fix: Re-link any orphaned attachments (`note_id IS NULL`) referenced in Markdown.
+    let relinked = relink_orphaned_attachments_in_tx(tx, &meta.id, &folder_path, body)?;
+
+    // Re-aggregate OCR text from linked attachments if empty or if orphaned attachments were re-linked.
+    if existing_ocr.is_empty() || relinked > 0 {
+        let mut att_stmt = tx.prepare(
+            "SELECT ocr_text FROM attachments WHERE note_id = ?1 AND ocr_text != '' ORDER BY updated_at ASC",
+        )?;
+        let texts: Vec<String> = att_stmt
+            .query_map(params![meta.id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(att_stmt);
+        if !texts.is_empty() {
+            existing_ocr = normalize_nfc(&texts.join("\n"));
+        }
+    }
+
+    tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![meta.id])?;
     tx.execute(
         "INSERT INTO notes_fts (note_id, title, body, ocr_text) VALUES (?1, ?2, ?3, ?4)",
         params![meta.id, title, normalized_body, existing_ocr],
@@ -213,7 +286,16 @@ pub fn upsert_note_with_frontmatter(
 
     tx.execute(
         "INSERT INTO note_metadata (note_id, file_path, folder_path, title, status, due_date, assignee, tags_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(note_id) DO UPDATE SET
+            file_path = excluded.file_path,
+            folder_path = excluded.folder_path,
+            title = excluded.title,
+            status = excluded.status,
+            due_date = excluded.due_date,
+            assignee = excluded.assignee,
+            tags_json = excluded.tags_json,
+            updated_at = excluded.updated_at",
         params![
             meta.id,
             meta.file_path,
@@ -227,6 +309,10 @@ pub fn upsert_note_with_frontmatter(
         ],
     )?;
 
+    tx.execute(
+        "DELETE FROM note_links WHERE source_note_id = ?1",
+        params![meta.id],
+    )?;
     for link in &links {
         tx.execute(
             "INSERT INTO note_links (source_note_id, position, target_text, target_note_id)
@@ -235,9 +321,93 @@ pub fn upsert_note_with_frontmatter(
         )?;
     }
 
-    tx.commit()?;
-    resolve_all_links(conn)?;
     Ok(())
+}
+
+/// Extracts relative attachment paths referenced by Markdown `![alt](path)`, `[label](path)`,
+/// or Obsidian-style `![[path]]` and resolves them against `folder_path`.
+pub fn extract_attachment_refs(folder_path: &str, body: &str) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_ref = |raw: &str| {
+        let trimmed = raw
+            .trim()
+            .trim_matches('<')
+            .trim_matches('>')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("./");
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("data:")
+            || trimmed.starts_with('#')
+        {
+            return;
+        }
+        let normalized = normalize_nfc(&trimmed.replace('\\', "/"));
+        let candidate = if normalized.starts_with("assets/") && !folder_path.is_empty() {
+            format!("{folder_path}/{normalized}")
+        } else {
+            normalized
+        };
+        if seen.insert(candidate.clone()) {
+            refs.push(candidate);
+        }
+    };
+
+    // Match Markdown links/images: ](target)
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("](") {
+        let start = cursor + rel + 2;
+        if let Some(end_rel) = body[start..].find(')') {
+            let inner = &body[start..start + end_rel];
+            if !inner.contains('\n') {
+                push_ref(inner);
+            }
+            cursor = start + end_rel + 1;
+        } else {
+            break;
+        }
+    }
+
+    // Match Obsidian embeds: ![[target]] or ![[target|alias]]
+    cursor = 0;
+    while let Some(rel) = body[cursor..].find("![[") {
+        let start = cursor + rel + 3;
+        if let Some(end_rel) = body[start..].find("]]") {
+            let inner = &body[start..start + end_rel];
+            if !inner.contains('\n') {
+                let target = inner.split('|').next().unwrap_or("").trim();
+                push_ref(target);
+            }
+            cursor = start + end_rel + 2;
+        } else {
+            break;
+        }
+    }
+
+    refs
+}
+
+fn relink_orphaned_attachments_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    note_id: &str,
+    folder_path: &str,
+    body: &str,
+) -> Result<usize, rusqlite::Error> {
+    let refs = extract_attachment_refs(folder_path, body);
+    let mut relinked = 0usize;
+    for rel_path in refs {
+        let changed = tx.execute(
+            "UPDATE attachments SET note_id = ?1 WHERE note_id IS NULL AND rel_path = ?2",
+            params![note_id, rel_path],
+        )?;
+        relinked += changed;
+    }
+    Ok(relinked)
 }
 
 pub fn refresh_note_ocr_fts(conn: &mut Connection, note_id: &str) -> Result<(), rusqlite::Error> {
@@ -270,19 +440,49 @@ pub fn refresh_note_ocr_fts(conn: &mut Connection, note_id: &str) -> Result<(), 
     Ok(())
 }
 
-pub fn remove_note_by_path(conn: &mut Connection, file_path: &str) -> Result<(), rusqlite::Error> {
-    let mut stmt = conn.prepare("SELECT id FROM notes WHERE file_path = ?1")?;
+fn remove_note_by_path_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    file_path: &str,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = tx.prepare("SELECT id FROM notes WHERE file_path = ?1")?;
     let ids: Vec<String> = stmt
         .query_map(params![file_path], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
     for id in &ids {
-        conn.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![id])?;
-        conn.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![id])?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
     }
-    resolve_all_links(conn)?;
     Ok(())
+}
+
+pub fn remove_note_by_path(conn: &mut Connection, file_path: &str) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction()?;
+    remove_note_by_path_in_tx(&tx, file_path)?;
+    resolve_all_links(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_notes(conn: &Connection) -> Result<Vec<NoteMeta>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, file_path, title, content_hash, updated_at
+         FROM notes
+         ORDER BY file_path ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(NoteMeta {
+                id: row.get(0)?,
+                file_path: row.get(1)?,
+                title: row.get(2)?,
+                content_hash: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 pub fn resolve_all_links(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -393,14 +593,16 @@ pub fn list_note_metadata(
     folder_path: Option<&str>,
 ) -> Result<Vec<NoteMetadataRecord>, rusqlite::Error> {
     let sql = if folder_path.is_some() {
-        "SELECT note_id, file_path, folder_path, title, status, due_date, assignee, tags_json, updated_at
-         FROM note_metadata
-         WHERE folder_path = ?1
-         ORDER BY updated_at DESC, file_path ASC"
+        "SELECT m.note_id, m.file_path, m.folder_path, m.title, m.status, m.due_date, m.assignee, m.tags_json, m.updated_at, n.content_hash
+         FROM note_metadata m
+         JOIN notes n ON n.id = m.note_id
+         WHERE m.folder_path = ?1
+         ORDER BY m.updated_at DESC, m.file_path ASC"
     } else {
-        "SELECT note_id, file_path, folder_path, title, status, due_date, assignee, tags_json, updated_at
-         FROM note_metadata
-         ORDER BY updated_at DESC, file_path ASC"
+        "SELECT m.note_id, m.file_path, m.folder_path, m.title, m.status, m.due_date, m.assignee, m.tags_json, m.updated_at, n.content_hash
+         FROM note_metadata m
+         JOIN notes n ON n.id = m.note_id
+         ORDER BY m.updated_at DESC, m.file_path ASC"
     };
 
     let mut stmt = conn.prepare(sql)?;
@@ -417,6 +619,7 @@ pub fn list_note_metadata(
             assignee: row.get(6)?,
             tags,
             updated_at: row.get(8)?,
+            content_hash: row.get(9)?,
         })
     };
 

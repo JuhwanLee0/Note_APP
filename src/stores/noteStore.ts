@@ -11,7 +11,9 @@ import {
 import { useFolderSyncStore } from '../features/sync/folderSyncStore';
 import {
   detectExternalDiskConflict,
+  requestWsTicket,
   syncManager,
+  type YjsMetadataPatch,
   type YjsNoteSession,
 } from '../features/sync/yjsBridge';
 import { DEFAULT_TEMPLATES } from '../features/templates/defaultTemplates';
@@ -25,6 +27,61 @@ import {
 import type { NoteDocument, UpdateNoteMetadataPayload } from '../types';
 
 let vaultSwitchEpoch = 0;
+let activeEditorFlusher: (() => Promise<void>) | null = null;
+
+export function registerEditorFlusher(flusher: (() => Promise<void>) | null): void {
+  activeEditorFlusher = flusher;
+}
+
+export async function flushPendingEditorSave(): Promise<void> {
+  if (!activeEditorFlusher) return;
+  try {
+    await activeEditorFlusher();
+  } catch {
+    // Save errors are surfaced via store conflictMessage
+  }
+}
+
+function tagsEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function buildRemoteMetadataDiff(
+  remoteMeta: YjsMetadataPatch,
+  currentMeta: NoteMetadataRecord | undefined
+): Omit<UpdateNoteMetadataPayload, 'filePath' | 'expectedHash' | 'vaultId'> | null {
+  const patch: Omit<UpdateNoteMetadataPayload, 'filePath' | 'expectedHash' | 'vaultId'> = {};
+  let hasDiff = false;
+
+  if (remoteMeta.title !== undefined && remoteMeta.title !== currentMeta?.title) {
+    patch.title = remoteMeta.title;
+    hasDiff = true;
+  }
+  if (remoteMeta.status !== undefined && remoteMeta.status !== currentMeta?.status) {
+    patch.status = remoteMeta.status;
+    hasDiff = true;
+  }
+  if (remoteMeta.dueDate !== undefined && remoteMeta.dueDate !== (currentMeta?.dueDate ?? null)) {
+    patch.dueDate = remoteMeta.dueDate;
+    hasDiff = true;
+  }
+  if (remoteMeta.assignee !== undefined && remoteMeta.assignee !== (currentMeta?.assignee ?? null)) {
+    patch.assignee = remoteMeta.assignee;
+    hasDiff = true;
+  }
+  if (remoteMeta.tags !== undefined && !tagsEqual(remoteMeta.tags, currentMeta?.tags)) {
+    patch.tags = remoteMeta.tags;
+    hasDiff = true;
+  }
+
+  return hasDiff ? patch : null;
+}
 
 interface NoteState {
   vaultId: string | null;
@@ -44,6 +101,7 @@ interface NoteState {
 
   initVault: (rootPath?: string) => Promise<void>;
   refreshIndexState: () => Promise<void>;
+  refreshChangedPaths: (paths: string[]) => Promise<void>;
   chooseVaultFolder: () => Promise<void>;
   setSelectedFolder: (folderPath: string | null) => void;
   clearConflict: () => void;
@@ -53,11 +111,21 @@ interface NoteState {
     initialContent?: string,
     folderPath?: string | null
   ) => Promise<NoteDocument>;
+  saveNoteContent: (noteId: string, content: string, title?: string) => Promise<void>;
   updateActiveContent: (content: string, title?: string) => Promise<void>;
   updateMetadata: (
     noteId: string,
     patch: Omit<UpdateNoteMetadataPayload, 'filePath' | 'expectedHash' | 'vaultId'>
   ) => Promise<void>;
+  applyRemoteNoteChange: (params: {
+    vaultId: string;
+    noteId: string;
+    remoteContent: string;
+    remoteMeta: YjsMetadataPatch;
+    divergedLocal?: string | null;
+    session?: YjsNoteSession | null;
+    boundEpoch?: number;
+  }) => Promise<void>;
   renameActiveNote: (newTitle: string) => Promise<number>;
   openOrCreateWikiLink: (targetText: string) => Promise<NoteDocument>;
   linkMentionInNote: (
@@ -73,10 +141,14 @@ async function ensureSyncedNoteSession(params: {
   vaultId: string;
   epoch: number;
   note: NoteDocument;
+  readOnly?: boolean;
   getCurrentVaultId: () => string | null;
 }): Promise<YjsNoteSession | null> {
   const existing = syncManager.getSession(params.vaultId, params.note.id);
-  if (existing && !existing.isDisposed) return existing;
+  if (existing && !existing.isDisposed) {
+    if (params.readOnly !== undefined) existing.setReadOnly(params.readOnly);
+    return existing;
+  }
 
   const persisted = await vaultAdapter.loadYjsState(params.note.id, params.vaultId);
   if (
@@ -89,6 +161,7 @@ async function ensureSyncedNoteSession(params: {
   return syncManager.getOrCreateSession({
     vaultId: params.vaultId,
     noteId: params.note.id,
+    readOnly: params.readOnly,
     persistedState: persisted ? new Uint8Array(persisted.stateBlob) : null,
     pendingDiskContent: params.note.content,
     lastExportedHash: persisted?.lastExportedHash ?? params.note.contentHash,
@@ -130,10 +203,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   quickOpenVisible: false,
 
   initVault: async (rootPath?: string) => {
+    // Issue 08 Fix: Flush any pending editor autosave before switching Vaults.
+    await flushPendingEditorSave();
+
     // Critical 04 Fix: Tear down all active WebSockets/Yjs sessions and invalidate
     // in-flight async operations BEFORE switching to the new Vault.
     const myEpoch = ++vaultSwitchEpoch;
     syncManager.switchVault(null);
+    useFolderSyncStore.getState().setActiveVaultId(null);
     useFolderSyncStore.getState().setSyncStatus('offline');
 
     if (vaultAdapter.isTauri()) {
@@ -163,6 +240,9 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         if (myEpoch !== vaultSwitchEpoch) return;
 
         syncManager.switchVault(info.vaultId);
+        // Issue 05 & 06 Fix: Bind sync store to this Vault ID & hydrate token from OS Keychain
+        useFolderSyncStore.getState().setActiveVaultId(info.vaultId);
+        void useFolderSyncStore.getState().hydrateAuthToken();
         const first = notes[0] ?? null;
         set({
           vaultId: info.vaultId,
@@ -205,6 +285,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     if (myEpoch !== vaultSwitchEpoch) return;
 
     syncManager.switchVault(info.vaultId);
+    useFolderSyncStore.getState().setActiveVaultId(info.vaultId);
     const first = notes[0] ?? null;
     set({
       vaultId: info.vaultId,
@@ -242,6 +323,65 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     });
   },
 
+  /**
+   * Issue 13 Fix: Incrementally applies only the paths reported by the file watcher
+   * instead of re-opening the entire Vault and re-indexing all N documents.
+   */
+  refreshChangedPaths: async (paths: string[]) => {
+    const { vaultId, vaultReady } = get();
+    if (!vaultReady || !vaultId) return;
+    if (!paths || paths.length === 0) {
+      await get().refreshIndexState();
+      return;
+    }
+
+    const myEpoch = vaultSwitchEpoch;
+    const result = await vaultAdapter.syncPaths(paths);
+    if (myEpoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return;
+
+    const removedSet = new Set(result.removedPaths);
+    const updatedByPath = new Map(result.updated.map((doc) => [doc.filePath, doc]));
+    const updatedById = new Map(result.updated.map((doc) => [doc.id, doc]));
+
+    const nextNotes: NoteDocument[] = [];
+    const seenIds = new Set<string>();
+    for (const existing of get().notes) {
+      if (removedSet.has(existing.filePath)) continue;
+      const replacement = updatedById.get(existing.id) ?? updatedByPath.get(existing.filePath);
+      if (replacement) {
+        if (!seenIds.has(replacement.id)) {
+          nextNotes.push(replacement);
+          seenIds.add(replacement.id);
+        }
+      } else {
+        nextNotes.push(existing);
+        seenIds.add(existing.id);
+      }
+    }
+    for (const doc of result.updated) {
+      if (!seenIds.has(doc.id)) {
+        nextNotes.unshift(doc);
+        seenIds.add(doc.id);
+      }
+    }
+
+    const [metadataRecords, folders] = await Promise.all([
+      vaultAdapter.listNoteMetadata(null, nextNotes),
+      vaultAdapter.listFolders(nextNotes),
+    ]);
+    if (myEpoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return;
+
+    const currentActiveId = get().activeNoteId;
+    const active = nextNotes.find((n) => n.id === currentActiveId) ?? nextNotes[0] ?? null;
+    set({
+      notes: nextNotes,
+      metadataRecords,
+      folders,
+      activeNoteId: active?.id ?? null,
+      backlinks: active ? computeBacklinks(active, nextNotes) : [],
+    });
+  },
+
   chooseVaultFolder: async () => {
     const picked = await vaultAdapter.pickVaultDirectory();
     if (!picked) return;
@@ -256,6 +396,11 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const { notes, vaultId, activeNoteId: prevActiveNoteId } = get();
     const target = notes.find((n) => n.id === noteId);
     if (!target) return;
+
+    // Issue 08 Fix: Flush any pending edit for the previous note before switching.
+    if (prevActiveNoteId && prevActiveNoteId !== target.id) {
+      void flushPendingEditorSave();
+    }
 
     // Issue 17 Fix: persist & release inactive note's live WS before activating new note
     if (vaultId && prevActiveNoteId && prevActiveNoteId !== target.id) {
@@ -276,28 +421,62 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const boundEpoch = vaultSwitchEpoch;
     const folderPath = deriveFolderPath(target.filePath);
     const syncStore = useFolderSyncStore.getState();
-    const cfg = syncStore.getFolderConfig(folderPath);
+    // Issue 05 Fix: Look up folder sync config strictly scoped to boundVaultId
+    const cfg = syncStore.getFolderConfig(folderPath, boundVaultId);
     if (cfg.syncMode === 'local_only') return;
+
+    const isReadOnlyConfig = cfg.role === 'reader';
 
     void (async () => {
       const session = await ensureSyncedNoteSession({
         vaultId: boundVaultId,
         epoch: boundEpoch,
         note: target,
+        readOnly: isReadOnlyConfig,
         getCurrentVaultId: () => get().vaultId,
       });
       if (!session || session.isDisposed) return;
       if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
 
-      if (syncStore.authToken && cfg.spaceId) {
+      const latestSyncStore = useFolderSyncStore.getState();
+      if (latestSyncStore.authToken && cfg.spaceId) {
+        const folderId = cfg.folderId ?? (folderPath || 'root');
+        let ticketRes: {
+          ticket: string;
+          expiresAt: number;
+          role: 'reader' | 'editor' | 'admin';
+        };
+        try {
+          // Issue 06 Fix: Obtain short-lived single-use WS ticket using Authorization header
+          ticketRes = await requestWsTicket({
+            serverUrl: latestSyncStore.serverUrl,
+            spaceId: cfg.spaceId,
+            folderId,
+            docId: target.id,
+            authToken: latestSyncStore.authToken,
+          });
+        } catch {
+          if (boundEpoch === vaultSwitchEpoch && get().vaultId === boundVaultId) {
+            latestSyncStore.setSyncStatus('offline');
+          }
+          return;
+        }
+        if (session.isDisposed || boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) {
+          return;
+        }
+
+        const effectiveReadOnly = isReadOnlyConfig || ticketRes.role === 'reader';
+        session.setReadOnly(effectiveReadOnly);
+
         session.connectWebSocket({
-          serverUrl: syncStore.serverUrl,
+          serverUrl: latestSyncStore.serverUrl,
           spaceId: cfg.spaceId,
-          folderId: cfg.folderId ?? (folderPath || 'root'),
-          token: syncStore.authToken,
+          folderId,
+          ticket: ticketRes.ticket,
+          readOnly: effectiveReadOnly,
           onStatusChange: (status) => {
             if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
-            syncStore.setSyncStatus(status);
+            useFolderSyncStore.getState().setSyncStatus(status);
           },
           onRemoteChange: (remoteContent, remoteMeta, divergedLocal) => {
             if (
@@ -307,103 +486,237 @@ export const useNoteStore = create<NoteState>((set, get) => ({
             ) {
               return;
             }
-            const latest = get().notes.find((n) => n.id === target.id);
-            if (!latest) return;
-
-            void (async () => {
-              try {
-                // Save diverged pre-join local draft as conflict copy if server already had content
-                if (divergedLocal && divergedLocal !== remoteContent) {
-                  const conflictDoc = await vaultAdapter.createNote({
-                    vaultId: boundVaultId,
-                    folderPath: deriveFolderPath(latest.filePath) || null,
-                    title: `${latest.title} (충돌 사본)`,
-                    content: divergedLocal,
-                  });
-                  syncStore.addConflict({
-                    noteId: latest.id,
-                    filePath: latest.filePath,
-                    conflictFilePath: conflictDoc.filePath,
-                    diskContent: divergedLocal,
-                    detectedAt: Date.now(),
-                  });
-                }
-
-                // Check if disk changed externally since last export before writing remote update
-                const extConflict = detectExternalDiskConflict({
-                  filePath: latest.filePath,
-                  diskHash: latest.contentHash,
-                  lastExportedHash: session.lastExportedHash,
-                  diskContent: latest.content,
-                });
-                if (extConflict && latest.content !== remoteContent) {
-                  const conflictDoc = await vaultAdapter.createNote({
-                    vaultId: boundVaultId,
-                    folderPath: deriveFolderPath(latest.filePath) || null,
-                    title: `${latest.title} (충돌 사본)`,
-                    content: extConflict.diskContent,
-                  });
-                  syncStore.addConflict({
-                    noteId: latest.id,
-                    filePath: latest.filePath,
-                    conflictFilePath: conflictDoc.filePath,
-                    diskContent: extConflict.diskContent,
-                    detectedAt: Date.now(),
-                  });
-                }
-
-                if (
-                  boundEpoch !== vaultSwitchEpoch ||
-                  get().vaultId !== boundVaultId
-                ) {
-                  return;
-                }
-
-                if (remoteContent === latest.content && !remoteMeta.title) return;
-                const saved = await vaultAdapter.saveNote(
-                  latest.filePath,
-                  remoteMeta.title ?? undefined,
-                  remoteContent,
-                  latest.id,
-                  latest.contentHash,
-                  boundVaultId
-                );
-                if (
-                  boundEpoch !== vaultSwitchEpoch ||
-                  get().vaultId !== boundVaultId
-                ) {
-                  return;
-                }
-                session.setLastExportedHash(saved.contentHash);
-                const updatedNotes = get().notes.map((n) =>
-                  n.id === saved.id ? saved : n
-                );
-                const metadataRecords = await vaultAdapter.listNoteMetadata(
-                  null,
-                  updatedNotes
-                );
-                if (
-                  boundEpoch !== vaultSwitchEpoch ||
-                  get().vaultId !== boundVaultId
-                ) {
-                  return;
-                }
-                set({
-                  notes: updatedNotes,
-                  metadataRecords,
-                  lastSavedAt: saved.updatedAt,
-                });
-              } catch (err) {
-                if (err instanceof VaultMismatchError) return;
-                if (err instanceof SaveConflictError) {
-                  set({ conflictMessage: err.message });
-                }
-              }
-            })();
+            void get().applyRemoteNoteChange({
+              vaultId: boundVaultId,
+              noteId: target.id,
+              remoteContent,
+              remoteMeta,
+              divergedLocal,
+              session,
+              boundEpoch,
+            });
           },
         });
       }
     })();
+  },
+
+  /**
+   * Issues 07 & 12 Fix:
+   * - Accepts empty string `""` as a valid remote document body (remote full deletion).
+   * - Compares against the CURRENT saved note & metadata in store (never initial snapshot).
+   * - Routes remote writes through `contentHash` validation; on external disk conflict,
+   *   preserves BOTH the external disk edit (as an atomic conflict copy) and the remote state.
+   * - Persists remote metadata changes (status, dueDate, assignee, tags, title) to disk.
+   */
+  applyRemoteNoteChange: async ({
+    vaultId: boundVaultId,
+    noteId,
+    remoteContent,
+    remoteMeta,
+    divergedLocal = null,
+    session = null,
+    boundEpoch = vaultSwitchEpoch,
+  }) => {
+    if (
+      (session && session.isDisposed) ||
+      boundEpoch !== vaultSwitchEpoch ||
+      get().vaultId !== boundVaultId
+    ) {
+      return;
+    }
+
+    const latest = get().notes.find((n) => n.id === noteId);
+    if (!latest) return;
+
+    const syncStore = useFolderSyncStore.getState();
+    const folderPath = deriveFolderPath(latest.filePath);
+
+    try {
+      // Preserve diverged pre-join local draft as conflict copy if server already had content
+      if (divergedLocal !== null && divergedLocal !== remoteContent) {
+        const conflictDoc = await vaultAdapter.createNote({
+          vaultId: boundVaultId,
+          folderPath: folderPath || null,
+          title: `${latest.title} (충돌 사본)`,
+          content: divergedLocal,
+        });
+        syncStore.addConflict({
+          noteId: latest.id,
+          filePath: latest.filePath,
+          conflictFilePath: conflictDoc.filePath,
+          diskContent: divergedLocal,
+          detectedAt: Date.now(),
+        });
+      }
+
+      // Check if disk changed externally since last export before writing remote update
+      if (session) {
+        const extConflict = detectExternalDiskConflict({
+          filePath: latest.filePath,
+          diskHash: latest.contentHash,
+          lastExportedHash: session.lastExportedHash,
+          diskContent: latest.content,
+        });
+        if (extConflict && latest.content !== remoteContent) {
+          const conflictDoc = await vaultAdapter.createNote({
+            vaultId: boundVaultId,
+            folderPath: folderPath || null,
+            title: `${latest.title} (충돌 사본)`,
+            content: extConflict.diskContent,
+          });
+          syncStore.addConflict({
+            noteId: latest.id,
+            filePath: latest.filePath,
+            conflictFilePath: conflictDoc.filePath,
+            diskContent: extConflict.diskContent,
+            detectedAt: Date.now(),
+          });
+        }
+      }
+
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+
+      const latestMeta = get().metadataRecords.find((m) => m.noteId === latest.id);
+      const contentChanged = remoteContent !== latest.content;
+      const metaPatch = buildRemoteMetadataDiff(remoteMeta, latestMeta);
+
+      if (!contentChanged && !metaPatch) {
+        return;
+      }
+
+      let currentDoc: NoteDocument = latest;
+      let conflictCopyCreated = false;
+
+      if (contentChanged) {
+        try {
+          currentDoc = await vaultAdapter.saveNote(
+            currentDoc.filePath,
+            remoteMeta.title ?? undefined,
+            remoteContent,
+            currentDoc.id,
+            currentDoc.contentHash,
+            boundVaultId
+          );
+        } catch (err) {
+          if (err instanceof SaveConflictError) {
+            // Issue 07 Fix: Disk was modified externally after latest was loaded.
+            // Preserve the external disk edit as a conflict copy, then apply remote
+            // state against the fresh disk hash so NEITHER version is lost.
+            const diskDoc = await vaultAdapter.readNote(currentDoc.filePath);
+            if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+
+            if (diskDoc.content !== remoteContent) {
+              const conflictDoc = await vaultAdapter.createNote({
+                vaultId: boundVaultId,
+                folderPath: folderPath || null,
+                title: `${diskDoc.title} (충돌 사본)`,
+                content: diskDoc.content,
+              });
+              conflictCopyCreated = true;
+              syncStore.addConflict({
+                noteId: diskDoc.id,
+                filePath: diskDoc.filePath,
+                conflictFilePath: conflictDoc.filePath,
+                diskContent: diskDoc.content,
+                detectedAt: Date.now(),
+              });
+            }
+
+            currentDoc = await vaultAdapter.saveNote(
+              diskDoc.filePath,
+              remoteMeta.title ?? undefined,
+              remoteContent,
+              diskDoc.id,
+              diskDoc.contentHash,
+              boundVaultId
+            );
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+
+      let updatedMetaRecord: NoteMetadataRecord | null = null;
+      if (metaPatch) {
+        try {
+          updatedMetaRecord = await vaultAdapter.updateNoteMetadata({
+            vaultId: boundVaultId,
+            filePath: currentDoc.filePath,
+            ...metaPatch,
+            expectedHash: currentDoc.contentHash,
+          });
+        } catch (err) {
+          if (err instanceof SaveConflictError) {
+            const diskDoc = await vaultAdapter.readNote(currentDoc.filePath);
+            if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+            if (!conflictCopyCreated) {
+              const conflictDoc = await vaultAdapter.createNote({
+                vaultId: boundVaultId,
+                folderPath: folderPath || null,
+                title: `${diskDoc.title} (충돌 사본)`,
+                content: diskDoc.content,
+              });
+              syncStore.addConflict({
+                noteId: diskDoc.id,
+                filePath: diskDoc.filePath,
+                conflictFilePath: conflictDoc.filePath,
+                diskContent: diskDoc.content,
+                detectedAt: Date.now(),
+              });
+            }
+            updatedMetaRecord = await vaultAdapter.updateNoteMetadata({
+              vaultId: boundVaultId,
+              filePath: diskDoc.filePath,
+              ...metaPatch,
+              expectedHash: diskDoc.contentHash,
+            });
+          } else {
+            throw err;
+          }
+        }
+        if (updatedMetaRecord) {
+          currentDoc = {
+            ...currentDoc,
+            title: updatedMetaRecord.title,
+            contentHash: updatedMetaRecord.contentHash,
+            updatedAt: updatedMetaRecord.updatedAt,
+          };
+        }
+      }
+
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+
+      if (session && !session.isDisposed) {
+        session.setLastExportedHash(currentDoc.contentHash);
+      }
+
+      const updatedNotes = get().notes.map((n) =>
+        n.id === currentDoc.id ? currentDoc : n
+      );
+      const metadataRecords = updatedMetaRecord
+        ? get().metadataRecords.map((m) =>
+            m.noteId === updatedMetaRecord!.noteId ? updatedMetaRecord! : m
+          )
+        : await vaultAdapter.listNoteMetadata(null, updatedNotes);
+      if (boundEpoch !== vaultSwitchEpoch || get().vaultId !== boundVaultId) return;
+
+      set({
+        notes: updatedNotes,
+        metadataRecords,
+        lastSavedAt: currentDoc.updatedAt,
+        conflictMessage: conflictCopyCreated
+          ? `외부 수정 충돌이 감지되어 충돌 사본을 보존했습니다: ${currentDoc.filePath}`
+          : get().conflictMessage,
+      });
+    } catch (err) {
+      if (err instanceof VaultMismatchError) return;
+      if (err instanceof SaveConflictError) {
+        set({ conflictMessage: err.message });
+      }
+    }
   },
 
   createNote: async (
@@ -426,7 +739,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
 
     if (boundVaultId && boundEpoch === vaultSwitchEpoch && get().vaultId === boundVaultId) {
       const noteFolder = deriveFolderPath(saved.filePath);
-      if (useFolderSyncStore.getState().isFolderSynced(noteFolder)) {
+      if (useFolderSyncStore.getState().isFolderSynced(noteFolder, boundVaultId)) {
         const session = await ensureSyncedNoteSession({
           vaultId: boundVaultId,
           epoch: boundEpoch,
@@ -466,16 +779,21 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     return saved;
   },
 
-  updateActiveContent: async (content: string, title?: string) => {
-    const { notes, activeNoteId, vaultId } = get();
-    const current = notes.find((n) => n.id === activeNoteId);
+  /**
+   * Issue 08 Fix: Saves a captured (noteId, content) snapshot directly to the
+   * intended note even if activeNoteId changed while a debounced save was pending.
+   */
+  saveNoteContent: async (noteId: string, content: string, title?: string) => {
+    const { notes, vaultId } = get();
+    const current = notes.find((n) => n.id === noteId);
     if (!current || !vaultId) return;
 
     const boundVaultId = vaultId;
     const boundEpoch = vaultSwitchEpoch;
     const folderPath = deriveFolderPath(current.filePath);
     const syncStore = useFolderSyncStore.getState();
-    const isSynced = syncStore.isFolderSynced(folderPath);
+    const cfg = syncStore.getFolderConfig(folderPath, boundVaultId);
+    const isSynced = cfg.syncMode !== 'local_only';
 
     set({ isSaving: true });
     try {
@@ -487,6 +805,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           vaultId: boundVaultId,
           epoch: boundEpoch,
           note: current,
+          readOnly: cfg.role === 'reader',
           getCurrentVaultId: () => get().vaultId,
         });
         if (!session || session.isDisposed) {
@@ -517,7 +836,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         }
         session.applyLocalContent(content);
         if (title !== undefined) session.applyLocalMetadata({ title });
-        contentToWrite = session.getContent();
+        contentToWrite = session.isReadOnly ? content : session.getContent();
       }
 
       // Critical 02 & 04 Fix: Only send explicit title when changed; always pass
@@ -543,13 +862,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         return;
       }
 
+      const activeNoteNow = updatedNotes.find((n) => n.id === get().activeNoteId) ?? null;
       set({
         notes: updatedNotes,
         metadataRecords,
         isSaving: false,
         lastSavedAt: saved.updatedAt,
         conflictMessage: null,
-        backlinks: computeBacklinks(saved, updatedNotes),
+        backlinks: activeNoteNow ? computeBacklinks(activeNoteNow, updatedNotes) : get().backlinks,
       });
     } catch (err) {
       if (err instanceof VaultMismatchError) {
@@ -568,6 +888,12 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     }
   },
 
+  updateActiveContent: async (content: string, title?: string) => {
+    const activeId = get().activeNoteId;
+    if (!activeId) return;
+    await get().saveNoteContent(activeId, content, title);
+  },
+
   updateMetadata: async (noteId, patch) => {
     const { notes, vaultId } = get();
     const target = notes.find((n) => n.id === noteId);
@@ -577,7 +903,8 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const boundEpoch = vaultSwitchEpoch;
     const folderPath = deriveFolderPath(target.filePath);
     const syncStore = useFolderSyncStore.getState();
-    const isSynced = syncStore.isFolderSynced(folderPath);
+    const cfg = syncStore.getFolderConfig(folderPath, boundVaultId);
+    const isSynced = cfg.syncMode !== 'local_only';
 
     try {
       let session: YjsNoteSession | null = null;
@@ -586,6 +913,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           vaultId: boundVaultId,
           epoch: boundEpoch,
           note: target,
+          readOnly: cfg.role === 'reader',
           getCurrentVaultId: () => get().vaultId,
         });
         session?.applyLocalMetadata(patch);
@@ -601,19 +929,29 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         return;
       }
 
-      // Issue 19 Fix: Apply authoritative backend-returned metadata immediately to UI state
+      // Issues 10 & 19 Fix: Apply authoritative backend-returned metadata AND the
+      // new contentHash immediately to both `notes`, `metadataRecords`, and the Yjs
+      // session so consecutive body edits never fail with stale-hash SaveConflictError.
       set((state) => ({
+        notes: state.notes.map((n) =>
+          n.id === updatedRecord.noteId
+            ? {
+                ...n,
+                title: updatedRecord.title,
+                contentHash: updatedRecord.contentHash,
+                updatedAt: updatedRecord.updatedAt,
+              }
+            : n
+        ),
         metadataRecords: state.metadataRecords.map((m) =>
           m.noteId === updatedRecord.noteId ? updatedRecord : m
         ),
         lastSavedAt: updatedRecord.updatedAt,
+        conflictMessage: null,
       }));
 
-      // Reload fresh hash after metadata write so subsequent body saves have the exact contentHash!
-      await get().refreshIndexState();
-      const refreshed = get().notes.find((n) => n.id === noteId);
-      if (session && refreshed && !session.isDisposed) {
-        session.setLastExportedHash(refreshed.contentHash);
+      if (session && !session.isDisposed) {
+        session.setLastExportedHash(updatedRecord.contentHash);
       }
     } catch (err) {
       if (err instanceof VaultMismatchError) return;

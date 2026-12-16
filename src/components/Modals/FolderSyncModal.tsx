@@ -39,29 +39,32 @@ const MODE_OPTIONS: Array<{
 
 export function FolderSyncModal({ folderPath, notes, onClose }: FolderSyncModalProps) {
   const {
+    activeVaultId,
     serverUrl,
     authToken,
     defaultSpaceId,
     conflicts,
+    folders: syncFoldersMap,
     getFolderConfig,
     setFolderSyncMode,
     setConnectionSettings,
     resolveConflict,
   } = useFolderSyncStore();
+  void syncFoldersMap;
 
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
   const [spaceInput, setSpaceInput] = useState(defaultSpaceId);
   const [roleInput, setRoleInput] = useState<'reader' | 'editor' | 'admin'>('editor');
 
-  const config = folderPath !== null ? getFolderConfig(folderPath) : null;
+  const config = folderPath !== null ? getFolderConfig(folderPath, activeVaultId) : null;
 
   useEffect(() => {
     if (folderPath === null) return;
-    const cfg = getFolderConfig(folderPath);
+    const cfg = getFolderConfig(folderPath, activeVaultId);
     setSpaceInput(cfg.spaceId ?? defaultSpaceId);
     setRoleInput(cfg.role ?? 'editor');
     vaultAdapter.listAttachments(folderPath).then(setAttachments).catch(() => setAttachments([]));
-  }, [defaultSpaceId, folderPath, getFolderConfig]);
+  }, [activeVaultId, defaultSpaceId, folderPath, getFolderConfig]);
 
   if (folderPath === null || !config) return null;
 
@@ -161,11 +164,14 @@ export function FolderSyncModal({ folderPath, notes, onClose }: FolderSyncModalP
             </div>
             <div className="grid grid-cols-2 gap-2">
               <label className="block">
-                <span className="text-[11px] text-zinc-400">인증 토큰 (Bearer)</span>
+                <span className="text-[11px] text-zinc-400">
+                  인증 토큰 (OS 키체인 보안 저장)
+                </span>
                 <input
                   type="password"
+                  autoComplete="off"
                   value={authToken}
-                  placeholder="선택 입력 (오프라인 테스트 시 비움)"
+                  placeholder="선택 입력 (로컬스토리지 미저장 · 일회성 WS 티켓 발급)"
                   onChange={(e) => setConnectionSettings({ authToken: e.target.value })}
                   className="mt-1 w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600"
                 />

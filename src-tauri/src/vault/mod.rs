@@ -157,6 +157,14 @@ pub struct NoteMetadataRecord {
     pub assignee: Option<String>,
     pub tags: Vec<String>,
     pub updated_at: i64,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPathsResult {
+    pub updated: Vec<NoteDocument>,
+    pub removed_paths: Vec<String>,
 }
 
 /// Distinguishes between an omitted JSON field (`Unchanged`), an explicit
@@ -323,12 +331,12 @@ impl VaultState {
         Ok(db::count_notes(&self.conn)?)
     }
 
-    /// Incrementally synchronize the index with files on disk.
-    /// Only files whose content hash changed are re-read and re-indexed,
-    /// and notes whose files disappeared are removed.
+    /// Issue 13 Fix: Single-transaction batch index synchronization with ONE
+    /// link resolution at the end instead of per-note transactions & O(N*(N+E)) link rebuilds.
     pub fn sync_index(&mut self) -> Result<usize, VaultError> {
         let files = frontmatter::collect_markdown_files(&self.root)?;
         let mut seen = HashSet::new();
+        let mut to_upsert: Vec<(NoteMeta, String, Frontmatter)> = Vec::new();
 
         for path in files {
             let rel_path = frontmatter::relative_path(&self.root, &path);
@@ -355,43 +363,84 @@ impl VaultState {
                 .map(|m| mtime_millis(&m))
                 .unwrap_or_else(|_| now_millis());
             let (meta, body, fm) = meta_from_content(&rel_path, &content, hash, updated_at);
-            db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm)?;
+            to_upsert.push((meta, body, fm));
         }
 
         let indexed_paths = db::all_note_paths(&self.conn)?;
-        for path in indexed_paths {
-            if !seen.contains(&path) {
-                db::remove_note_by_path(&mut self.conn, &path)?;
-            }
-        }
-        db::resolve_all_links(&self.conn)?;
+        let to_remove: Vec<String> = indexed_paths
+            .into_iter()
+            .filter(|path| !seen.contains(path))
+            .collect();
+
+        db::upsert_notes_batch(&mut self.conn, &to_upsert, &to_remove)?;
         Ok(seen.len())
     }
 
-    pub fn list_notes(&mut self) -> Result<Vec<NoteMeta>, VaultError> {
-        let files = frontmatter::collect_markdown_files(&self.root)?;
-        let mut notes = Vec::new();
+    /// Issue 13 Fix: Incrementally updates ONLY the changed relative paths
+    /// reported by the file watcher in a single SQLite batch transaction.
+    pub fn sync_paths(&mut self, rel_paths: &[String]) -> Result<SyncPathsResult, VaultError> {
+        let mut to_upsert: Vec<(NoteMeta, String, Frontmatter)> = Vec::new();
+        let mut updated_docs: Vec<NoteDocument> = Vec::new();
+        let mut removed_paths: Vec<String> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
 
-        for path in files {
-            let rel_path = frontmatter::relative_path(&self.root, &path);
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
+        for raw_rel in rel_paths {
+            let normalized = raw_rel.replace('\\', "/");
+            if !normalized.to_ascii_lowercase().ends_with(".md") {
+                continue;
+            }
+            if !seen_paths.insert(normalized.clone()) {
+                continue;
+            }
+
+            let target = match resolve_safe_path(&self.root, &normalized) {
+                Ok(p) => p,
                 Err(_) => continue,
             };
-            let content = match String::from_utf8(bytes.clone()) {
-                Ok(content) => content,
-                Err(_) => continue,
-            };
-            let hash = sha256_hex(&bytes);
-            let updated_at = fs::metadata(&path)
-                .map(|m| mtime_millis(&m))
-                .unwrap_or_else(|_| now_millis());
-            let (meta, _, _) = meta_from_content(&rel_path, &content, hash, updated_at);
-            notes.push(meta);
+            let rel_path = frontmatter::relative_path(&self.root, &target);
+
+            match fs::read(&target) {
+                Ok(bytes) => {
+                    if !target.is_file() {
+                        continue;
+                    }
+                    let hash = sha256_hex(&bytes);
+                    let content = match String::from_utf8(bytes) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    let updated_at = fs::metadata(&target)
+                        .map(|m| mtime_millis(&m))
+                        .unwrap_or_else(|_| now_millis());
+                    let (meta, body, fm) = meta_from_content(&rel_path, &content, hash.clone(), updated_at);
+
+                    let changed = db::existing_hash(&self.conn, &rel_path)?.as_deref() != Some(hash.as_str());
+                    if changed {
+                        to_upsert.push((meta.clone(), body.clone(), fm));
+                    }
+                    updated_docs.push(NoteDocument { meta, content: body });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if db::existing_hash(&self.conn, &rel_path)?.is_some() {
+                        removed_paths.push(rel_path);
+                    }
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
         }
 
-        notes.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-        Ok(notes)
+        if !to_upsert.is_empty() || !removed_paths.is_empty() {
+            db::upsert_notes_batch(&mut self.conn, &to_upsert, &removed_paths)?;
+        }
+
+        Ok(SyncPathsResult {
+            updated: updated_docs,
+            removed_paths,
+        })
+    }
+
+    pub fn list_notes(&mut self) -> Result<Vec<NoteMeta>, VaultError> {
+        Ok(db::list_notes(&self.conn)?)
     }
 
     pub fn read_note(&mut self, file_path: &str) -> Result<NoteDocument, VaultError> {
@@ -415,9 +464,12 @@ impl VaultState {
         let updated_at = fs::metadata(&target)
             .map(|m| mtime_millis(&m))
             .unwrap_or_else(|_| now_millis());
-        let (meta, body, fm) = meta_from_content(&rel_path, &content, hash, updated_at);
+        let (meta, body, fm) = meta_from_content(&rel_path, &content, hash.clone(), updated_at);
 
-        let _ = db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm);
+        // Issue 13 & 14 Fix: Only touch SQLite when the note is new or its content hash changed.
+        if db::existing_hash(&self.conn, &rel_path)?.as_deref() != Some(hash.as_str()) {
+            let _ = db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm);
+        }
 
         Ok(NoteDocument { meta, content: body })
     }
@@ -639,15 +691,13 @@ impl VaultState {
     }
 
     pub fn list_note_metadata(
-        &mut self,
+        &self,
         folder_path: Option<&str>,
     ) -> Result<Vec<NoteMetadataRecord>, VaultError> {
-        self.sync_index()?;
         Ok(db::list_note_metadata(&self.conn, folder_path)?)
     }
 
-    pub fn list_folders(&mut self) -> Result<Vec<String>, VaultError> {
-        self.sync_index()?;
+    pub fn list_folders(&self) -> Result<Vec<String>, VaultError> {
         Ok(db::list_folders(&self.conn)?)
     }
 
@@ -757,6 +807,7 @@ impl VaultState {
             assignee,
             tags,
             updated_at,
+            content_hash: note.content_hash,
         })
     }
 
@@ -775,8 +826,7 @@ impl VaultState {
         Ok(db::search_notes_paginated(&self.conn, query, limit, offset)?)
     }
 
-    pub fn get_backlinks(&mut self, note_id: &str) -> Result<Vec<BacklinkItem>, VaultError> {
-        self.sync_index()?;
+    pub fn get_backlinks(&self, note_id: &str) -> Result<Vec<BacklinkItem>, VaultError> {
         Ok(db::get_backlinks(&self.conn, note_id)?)
     }
 
@@ -874,7 +924,6 @@ impl VaultState {
         atomic_write(&new_abs, &rendered_target)?;
         if new_abs != old_abs {
             let _ = fs::remove_file(&old_abs);
-            db::remove_note_by_path(&mut self.conn, &old_rel)?;
         }
 
         let new_hash = sha256_hex(rendered_target.as_bytes());
@@ -886,6 +935,7 @@ impl VaultState {
             content_hash: new_hash,
             updated_at,
         };
+        // UPSERT updates file_path in-place for the same note ID, preserving attachment FKs!
         db::upsert_note_with_frontmatter(&mut self.conn, &note_meta, old_split.body, &fm)?;
 
         // Scan all other markdown files and rewrite backlinks preserving aliases

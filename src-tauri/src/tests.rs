@@ -850,3 +850,159 @@ fn medium_19_metadata_patch_distinguishes_omitted_vs_explicit_null_clear() {
     assert_eq!(cached[0].due_date, None);
     assert_eq!(cached[0].assignee, None);
 }
+
+#[test]
+fn high_10_metadata_update_returns_fresh_content_hash_for_consecutive_body_save() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    let created = save(
+        &mut vault,
+        "사역/연속편집.md",
+        "---\nstatus: \"대기\"\n---\n# 연속편집\n\n초기 본문",
+        None,
+    );
+    let initial_hash = created.note.content_hash.clone();
+
+    let meta_res = vault
+        .update_note_metadata(UpdateNoteMetadataPayload {
+            vault_id: None,
+            file_path: "사역/연속편집.md".into(),
+            title: None,
+            status: Some("진행중".into()),
+            due_date: NullablePatch::Unchanged,
+            assignee: NullablePatch::Set("김간사".into()),
+            tags: None,
+            expected_hash: Some(initial_hash.clone()),
+        })
+        .unwrap();
+
+    assert_ne!(meta_res.content_hash, initial_hash);
+    assert!(!meta_res.content_hash.is_empty());
+
+    // Immediately saving the body with meta_res.content_hash succeeds without conflict!
+    let save_res = vault
+        .save_note(SaveNotePayload {
+            vault_id: None,
+            file_path: "사역/연속편집.md".into(),
+            title: None,
+            content: "# 연속편집\n\n본문 추가 수정".into(),
+            expected_hash: Some(meta_res.content_hash),
+        })
+        .unwrap();
+    assert!(!save_res.conflict);
+}
+
+#[test]
+fn high_13_sync_paths_updates_only_changed_documents_incrementally() {
+    let env = TempEnv::new();
+    let mut vault = env.open();
+
+    save(&mut vault, "a.md", "# A\n\n원본 A", None);
+    save(&mut vault, "b.md", "# B\n\n원본 B", None);
+
+    // Externally edit a.md and delete b.md on disk
+    fs::write(env.vault_dir.join("a.md"), "# A\n\n증분 갱신된 A [[c]]").unwrap();
+    fs::remove_file(env.vault_dir.join("b.md")).unwrap();
+    fs::write(env.vault_dir.join("c.md"), "# C\n\n새로 추가된 C").unwrap();
+
+    let synced = vault
+        .sync_paths(&["a.md".into(), "b.md".into(), "c.md".into()])
+        .unwrap();
+    assert_eq!(synced.updated.len(), 2);
+    assert_eq!(synced.removed_paths, vec!["b.md".to_string()]);
+    assert_eq!(vault.note_count().unwrap(), 2);
+    assert_eq!(vault.search_notes("증분").unwrap().len(), 1);
+    assert_eq!(vault.search_notes("원본 B").unwrap().len(), 0);
+
+    // Backlink from a.md -> c.md was resolved in the same batch!
+    let c_note = vault
+        .list_notes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.file_path == "c.md")
+        .unwrap();
+    let backlinks = vault.get_backlinks(&c_note.id).unwrap();
+    assert_eq!(backlinks.len(), 1);
+    assert_eq!(backlinks[0].source_file_path, "a.md");
+}
+
+#[test]
+fn high_14_sqlite_upsert_preserves_attachment_fk_and_relinks_orphaned_attachments() {
+    let env = TempEnv::new();
+    let provider = Arc::new(MockOcrProvider {
+        text: "첨부 OCR 보존 테스트".to_string(),
+    });
+    let mut vault = VaultState::open_with_ocr(&env.vault_dir, &env.data_dir, provider).unwrap();
+
+    let created = save(
+        &mut vault,
+        "선교회/첨부테스트.md",
+        "# 첨부테스트\n\n초기 본문",
+        None,
+    );
+    let note_id = created.note.id.clone();
+
+    let att = vault
+        .save_attachment(SaveAttachmentPayload {
+            vault_id: None,
+            note_file_path: "선교회/첨부테스트.md".into(),
+            file_name: "flyer.png".into(),
+            bytes: b"png-bytes".to_vec(),
+        })
+        .unwrap();
+    assert_eq!(att.note_id.as_deref(), Some(note_id.as_str()));
+
+    // Wait for OCR worker to finish
+    for _ in 0..40 {
+        let list = vault.list_attachments(Some("선교회")).unwrap();
+        if list.first().map(|a| a.ocr_status.as_str()) == Some("done") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // 1. Reading, saving, updating metadata, and renaming MUST keep attachment.note_id intact!
+    let _ = vault.read_note("선교회/첨부테스트.md").unwrap();
+    let saved = save(
+        &mut vault,
+        "선교회/첨부테스트.md",
+        &format!("# 첨부테스트\n\n![포스터]({})\n\n수정됨", att.markdown_link),
+        None,
+    );
+    assert_eq!(saved.note.id, note_id);
+    let _ = vault
+        .update_note_metadata(UpdateNoteMetadataPayload {
+            vault_id: None,
+            file_path: "선교회/첨부테스트.md".into(),
+            title: None,
+            status: Some("완료".into()),
+            due_date: NullablePatch::Unchanged,
+            assignee: NullablePatch::Unchanged,
+            tags: None,
+            expected_hash: Some(saved.note.content_hash),
+        })
+        .unwrap();
+
+    let after_edits = vault.list_attachments(Some("선교회")).unwrap();
+    assert_eq!(after_edits.len(), 1);
+    assert_eq!(after_edits[0].note_id.as_deref(), Some(note_id.as_str()));
+
+    // 2. Simulate a previously orphaned attachment (`note_id = NULL`) and verify UPSERT rebuilds link from Markdown ref!
+    {
+        let conn = rusqlite::Connection::open(vault.db_path()).unwrap();
+        conn.execute("UPDATE attachments SET note_id = NULL", []).unwrap();
+    }
+    assert_eq!(vault.list_attachments(Some("선교회")).unwrap()[0].note_id, None);
+
+    // Re-saving note triggers UPSERT + relink_orphaned_attachments_in_tx
+    let _ = save(
+        &mut vault,
+        "선교회/첨부테스트.md",
+        &format!("# 첨부테스트\n\n![포스터]({})\n\n재연결 확인", att.markdown_link),
+        None,
+    );
+    let after_relink = vault.list_attachments(Some("선교회")).unwrap();
+    assert_eq!(after_relink[0].note_id.as_deref(), Some(note_id.as_str()));
+    assert_eq!(vault.search_notes("보존 테스트").unwrap().len(), 1);
+}

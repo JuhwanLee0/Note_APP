@@ -4,7 +4,12 @@ import {
   isValidSha256Hex,
   sha256Hex,
 } from "./attachments";
-import { extractBearerToken, verifyToken } from "./auth";
+import {
+  extractBearerToken,
+  signWsTicket,
+  verifyToken,
+  verifyWsTicket,
+} from "./auth";
 import {
   createFolder,
   folderBelongsToSpace,
@@ -74,11 +79,41 @@ export async function handleRequest(
 
   const isWsUpgrade =
     request.headers.get("Upgrade")?.toLowerCase() === "websocket";
-  const token =
-    extractBearerToken(request.headers.get("Authorization")) ??
-    (isWsUpgrade ? url.searchParams.get("token")?.trim() || null : null);
-  const auth = token ? await verifyToken(token, env.AUTH_SECRET) : null;
-  if (!auth) {
+  const isDocWsRoute =
+    segments[0] === "spaces" &&
+    segments.length === 7 &&
+    segments[2] === "folders" &&
+    segments[4] === "documents" &&
+    segments[6] === "ws";
+
+  // Issue 06 Fix: Reject long-lived Bearer tokens in URL query strings.
+  // WebSocket upgrades authenticate via Authorization header OR a short-lived
+  // single-use `?ticket=` issued by `POST .../ws-ticket`.
+  const bearerToken = extractBearerToken(request.headers.get("Authorization"));
+  let authSub: string | null = null;
+  let ticketRole: Role | null = null;
+
+  if (bearerToken) {
+    const verified = await verifyToken(bearerToken, env.AUTH_SECRET);
+    if (verified) {
+      authSub = verified.sub;
+    }
+  } else if (isWsUpgrade && isDocWsRoute) {
+    const ticket = url.searchParams.get("ticket")?.trim() || null;
+    if (ticket) {
+      const verifiedTicket = await verifyWsTicket(ticket, env.AUTH_SECRET, {
+        spaceId: segments[1],
+        folderId: segments[3],
+        docId: segments[5],
+      });
+      if (verifiedTicket) {
+        authSub = verifiedTicket.sub;
+        ticketRole = verifiedTicket.role;
+      }
+    }
+  }
+
+  if (!authSub) {
     return json({ error: "unauthorized" }, 401, {
       "www-authenticate": "Bearer",
     });
@@ -91,21 +126,42 @@ export async function handleRequest(
   const spaceId = segments[1];
   const rest = segments.slice(2);
 
-  const role = await getSpaceRole(env.DB, spaceId, auth.sub);
+  const dbRole = await getSpaceRole(env.DB, spaceId, authSub);
+  const role = dbRole;
   if (!role || !canRead(role)) {
     return json({ error: "forbidden" }, 403);
   }
+  // If connected via a ticket, never escalate above either the ticket role or current DB role.
+  const effectiveRole: Role =
+    ticketRole === "reader" ? "reader" : role;
 
   if (rest.length === 1 && rest[0] === "folders") {
-    return handleFolders(request, env, spaceId, role);
+    return handleFolders(request, env, spaceId, effectiveRole);
   }
 
   if (rest.length === 1 && rest[0] === "publish") {
-    return handlePublish(request, env, spaceId, role, auth.sub);
+    return handlePublish(request, env, spaceId, effectiveRole, authSub);
   }
 
   if (rest[0] === "attachments") {
-    return handleAttachments(request, env, spaceId, rest, role, auth.sub, url);
+    return handleAttachments(request, env, spaceId, rest, effectiveRole, authSub, url);
+  }
+
+  if (
+    rest.length === 5 &&
+    rest[0] === "folders" &&
+    rest[2] === "documents" &&
+    rest[4] === "ws-ticket"
+  ) {
+    return handleIssueWsTicket(
+      request,
+      env,
+      spaceId,
+      rest[1],
+      rest[3],
+      effectiveRole,
+      authSub,
+    );
   }
 
   if (
@@ -120,12 +176,49 @@ export async function handleRequest(
       spaceId,
       rest[1],
       rest[3],
-      role,
-      auth.sub,
+      effectiveRole,
+      authSub,
     );
   }
 
   return json({ error: "not found" }, 404);
+}
+
+async function handleIssueWsTicket(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  folderId: string,
+  docId: string,
+  role: Role,
+  userId: string,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return json({ error: "method not allowed" }, 405);
+  }
+  if (!(await folderBelongsToSpace(env.DB, spaceId, folderId))) {
+    return json({ error: "folder not found in space" }, 404);
+  }
+
+  const { ticket, payload } = await signWsTicket(
+    {
+      sub: userId,
+      spaceId,
+      folderId,
+      docId,
+      role,
+    },
+    env.AUTH_SECRET,
+  );
+  return json(
+    {
+      ticket,
+      expiresAt: payload.exp * 1000,
+      role: payload.role,
+    },
+    200,
+    { "cache-control": "no-store" },
+  );
 }
 
 async function handleFolders(

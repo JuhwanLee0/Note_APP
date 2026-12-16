@@ -21,6 +21,7 @@ import type {
   RenameNoteResult,
   SaveYjsStatePayload,
   SearchResult,
+  SyncPathsResult,
   UpdateNoteMetadataPayload,
   VaultInfo,
   YjsPersistedState,
@@ -281,6 +282,7 @@ function toDemoMetadata(stored: StoredDemoNote): NoteMetadataRecord {
     assignee: props.assignee,
     tags: props.tags,
     updatedAt: stored.updatedAt,
+    contentHash: stored.contentHash,
   };
 }
 
@@ -761,6 +763,52 @@ export const vaultAdapter = {
       } catch {
         // ignore quota errors
       }
+    }
+  },
+
+  async readNote(filePath: string): Promise<NoteDocument> {
+    if (isTauriEnv()) {
+      return ipc.readNote(filePath);
+    }
+    const stored = loadDemoStoredNotes(activeDemoVaultId);
+    const found = stored.find((n) => n.filePath === filePath);
+    if (!found) throw new Error(`Note not found: ${filePath}`);
+    return toNoteDocument(found);
+  },
+
+  async syncPaths(paths: string[]): Promise<SyncPathsResult> {
+    if (isTauriEnv()) {
+      return ipc.syncPaths(paths);
+    }
+    const stored = loadDemoStoredNotes(activeDemoVaultId);
+    const pathSet = new Set(paths.map((p) => p.replace(/\\/g, '/')));
+    const updated: NoteDocument[] = [];
+    const removedPaths: string[] = [];
+    for (const p of pathSet) {
+      if (!p.toLowerCase().endsWith('.md')) continue;
+      const found = stored.find((n) => n.filePath === p);
+      if (found) updated.push(toNoteDocument(found));
+      else removedPaths.push(p);
+    }
+    return { updated, removedPaths };
+  },
+
+  async storeAuthToken(account: string, token: string): Promise<void> {
+    if (isTauriEnv()) {
+      await ipc.storeAuthToken(account, token);
+    }
+  },
+
+  async loadAuthToken(account: string): Promise<string | null> {
+    if (isTauriEnv()) {
+      return ipc.loadAuthToken(account);
+    }
+    return null;
+  },
+
+  async deleteAuthToken(account: string): Promise<void> {
+    if (isTauriEnv()) {
+      await ipc.deleteAuthToken(account);
     }
   },
 

@@ -12,6 +12,7 @@ import type {
   SaveNoteResult,
   SaveYjsStatePayload,
   SearchResult,
+  SyncPathsResult,
   UpdateNoteMetadataPayload,
   VaultInfo,
   YjsPersistedState,
@@ -75,6 +76,18 @@ export const ipc = {
 
   saveYjsState: (payload: SaveYjsStatePayload) =>
     invoke<void>('save_yjs_state', { payload }),
+
+  syncPaths: (paths: string[]) =>
+    invoke<SyncPathsResult>('sync_paths', { paths }),
+
+  storeAuthToken: (account: string, token: string) =>
+    invoke<void>('store_auth_token', { account, token }),
+
+  loadAuthToken: (account: string) =>
+    invoke<string | null>('load_auth_token', { account }),
+
+  deleteAuthToken: (account: string) =>
+    invoke<void>('delete_auth_token', { account }),
 
   fetchUrlHtml: (url: string) =>
     invoke<string>('fetch_url_html', { url }),

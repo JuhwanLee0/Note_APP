@@ -382,4 +382,95 @@ describe("YjsRoom Durable Object", () => {
       vi.useRealTimers();
     }
   });
+
+  it("[High 11] separates read-only handshake: sends STEP2 directly to readers (never STEP1) and streams live updates without closing", async () => {
+    const ctx = new FakeDurableObjectState();
+    const room = new YjsRoom(ctx.asState(), {});
+    await room.waitForReady();
+    const writer = newConnection(ctx, "alice", "editor");
+
+    const doc = new Y.Doc();
+    doc.getText("body").insert(0, "initial shared body");
+    await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+
+    // Stub Cloudflare Workers' WebSocketPair & 101 Response so we can exercise room.fetch() in Node
+    const originalWsPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const OriginalResponse = globalThis.Response;
+    const createdPairs: Array<[FakeWebSocket, FakeWebSocket]> = [];
+    class FakeWebSocketPair {
+      0: WebSocket;
+      1: WebSocket;
+      constructor() {
+        const client = new FakeWebSocket();
+        const server = new FakeWebSocket();
+        createdPairs.push([client, server]);
+        this[0] = client.asWebSocket();
+        this[1] = server.asWebSocket();
+      }
+    }
+    (globalThis as Record<string, unknown>).WebSocketPair = FakeWebSocketPair;
+    (globalThis as Record<string, unknown>).Response = class MockWorkerResponse {
+      status = 200;
+      webSocket?: WebSocket;
+      constructor(body: BodyInit | null, init?: ResponseInit & { webSocket?: WebSocket }) {
+        if (init?.status === 101) {
+          this.status = 101;
+          this.webSocket = init.webSocket;
+          return;
+        }
+        return new OriginalResponse(body, init) as unknown as MockWorkerResponse;
+      }
+    };
+    try {
+      // Connect read-only user via fetch()
+      await room.fetch(
+        new Request("https://yjs-room.internal/connect", {
+          headers: {
+            Upgrade: "websocket",
+            "x-user-id": "bob",
+            "x-role": "reader",
+          },
+        }),
+      );
+      const readerServerSocket = createdPairs[0][1];
+      const initialMsgs = newMessagesSince(readerServerSocket, 0);
+      expect(initialMsgs).toHaveLength(1);
+      // MUST be TAG_SYNC_STEP2 (unidirectional push), NOT TAG_SYNC_STEP1!
+      expect(initialMsgs[0].tag).toBe(TAG_SYNC_STEP2);
+      expect(readerServerSocket.closed).toBeNull();
+
+      const readerDoc = new Y.Doc();
+      Y.applyUpdate(readerDoc, initialMsgs[0].payload);
+      expect(readerDoc.getText("body").toString()).toBe("initial shared body");
+
+      // Subsequent writer updates stream live to reader without closing reader
+      const beforeBroadcast = readerServerSocket.sent.length;
+      doc.getText("body").insert(doc.getText("body").length, " + live");
+      await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+      const updates = newMessagesSince(readerServerSocket, beforeBroadcast);
+      expect(updates).toHaveLength(1);
+      expect(updates[0].tag).toBe(TAG_UPDATE);
+      Y.applyUpdate(readerDoc, updates[0].payload);
+      expect(readerDoc.getText("body").toString()).toBe("initial shared body + live");
+      expect(readerServerSocket.closed).toBeNull();
+
+      // Contrast: editor connection still receives TAG_SYNC_STEP1 for bidirectional sync
+      await room.fetch(
+        new Request("https://yjs-room.internal/connect", {
+          headers: {
+            Upgrade: "websocket",
+            "x-user-id": "carol",
+            "x-role": "editor",
+          },
+        }),
+      );
+      const editorServerSocket = createdPairs[1][1];
+      const editorMsgs = newMessagesSince(editorServerSocket, 0);
+      expect(editorMsgs).toHaveLength(1);
+      expect(editorMsgs[0].tag).toBe(TAG_SYNC_STEP1);
+    } finally {
+      (globalThis as Record<string, unknown>).WebSocketPair = originalWsPair;
+      globalThis.Response = OriginalResponse;
+    }
+  });
 });

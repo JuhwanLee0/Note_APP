@@ -15,6 +15,7 @@ export interface NoteMetadataRecord extends FrontmatterProps {
   folderPath: string;
   title: string;
   updatedAt: number;
+  contentHash: string;
 }
 
 export function deriveFolderPath(filePath: string): string {
