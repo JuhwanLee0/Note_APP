@@ -1,55 +1,12 @@
+use icu_normalizer::ComposingNormalizerBorrowed;
 use std::path::{Component, Path, PathBuf};
 
-/// Normalize a string to NFC. Handles algorithmic Hangul syllable composition
-/// (including decomposed Jamo sequences commonly produced on macOS) while
-/// preserving all other characters unchanged.
+/// L-08 Fix: Standard UAX #15 Unicode NFC normalization via ICU4X (`icu_normalizer`),
+/// handling Hangul Jamo composition, Latin combining marks, CJK compatibility, and all scripts.
 pub fn normalize_nfc(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if is_hangul_l(c) && i + 1 < chars.len() && is_hangul_v(chars[i + 1]) {
-            let l_index = c as u32 - 0x1100;
-            let v_index = chars[i + 1] as u32 - 0x1161;
-            let mut syllable = 0xAC00 + (l_index * 21 + v_index) * 28;
-            let mut advance = 2;
-            if i + 2 < chars.len() && is_hangul_t(chars[i + 2]) {
-                let t_index = chars[i + 2] as u32 - 0x11A7;
-                syllable += t_index;
-                advance = 3;
-            }
-            if let Some(composed) = char::from_u32(syllable) {
-                out.push(composed);
-            } else {
-                out.push(c);
-                out.push(chars[i + 1]);
-                if advance == 3 {
-                    out.push(chars[i + 2]);
-                }
-            }
-            i += advance;
-        } else {
-            out.push(c);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn is_hangul_l(c: char) -> bool {
-    let code = c as u32;
-    (0x1100..=0x1112).contains(&code)
-}
-
-fn is_hangul_v(c: char) -> bool {
-    let code = c as u32;
-    (0x1161..=0x1175).contains(&code)
-}
-
-fn is_hangul_t(c: char) -> bool {
-    let code = c as u32;
-    (0x11A8..=0x11C2).contains(&code)
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(input)
+        .into_owned()
 }
 
 #[derive(Debug)]
@@ -159,9 +116,21 @@ impl Frontmatter {
 
     pub fn linknote_id(&self) -> Option<String> {
         let raw = self.get("linknote_id")?;
-        uuid::Uuid::parse_str(raw.trim())
-            .ok()
-            .map(|id| id.to_string())
+        let trimmed = raw.trim();
+        if let Ok(id) = uuid::Uuid::parse_str(trimmed) {
+            return Some(id.to_string());
+        }
+        // H-06 Fix: Also preserve valid cross-device sync IDs (e.g. `note-<uuid>` from web clients)
+        if !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && !trimmed.starts_with("path:")
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Some(trimmed.to_string());
+        }
+        None
     }
 
     pub fn set_linknote_id(&mut self, id: &str) {
@@ -421,6 +390,8 @@ mod tests {
         assert_eq!(normalize_nfc(nfd), "기도");
         assert_eq!(normalize_nfc("\u{1100}\u{1169}"), "고");
         assert_eq!(normalize_nfc("기도제목"), "기도제목");
+        // L-08: Also normalizes non-Hangul combining sequences (e.g. Latin Cafe\u{0301} -> Café)
+        assert_eq!(normalize_nfc("Cafe\u{0301}"), "Café");
     }
 
     #[test]

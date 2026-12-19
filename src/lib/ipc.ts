@@ -14,6 +14,7 @@ import type {
   SearchResult,
   SyncPathsResult,
   UpdateNoteMetadataPayload,
+  UpsertSyncedNotePayload,
   VaultInfo,
   YjsPersistedState,
 } from '../types';
@@ -24,6 +25,8 @@ export const ipc = {
 
   listNotes: () => invoke<NoteMeta[]>('list_notes'),
 
+  listNoteDocuments: () => invoke<NoteDocument[]>('list_note_documents'),
+
   readNote: (filePath: string) =>
     invoke<NoteDocument>('read_note', { filePath }),
 
@@ -33,8 +36,8 @@ export const ipc = {
   saveNote: (payload: SaveNotePayload) =>
     invoke<SaveNoteResult>('save_note', { payload }),
 
-  searchNotes: (query: string, limit = 30, offset = 0) =>
-    invoke<SearchResult[]>('search_notes', { query, limit, offset }),
+  searchNotes: (query: string, limit = 30, offset = 0, after?: SearchResult) =>
+    invoke<SearchResult[]>('search_notes', { query, limit, offset, after }),
 
   getBacklinks: (noteId: string) =>
     invoke<BacklinkItem[]>('get_backlinks', { noteId }),
@@ -52,6 +55,11 @@ export const ipc = {
   saveAttachment: (payload: SaveAttachmentPayload) =>
     invoke<AttachmentRecord>('save_attachment', { payload }),
 
+  readAttachmentBytes: (relPath: string, vaultId: string) =>
+    invoke<number[]>('read_attachment_bytes', { relPath, vaultId }),
+  restoreAttachment: (payload: SaveAttachmentPayload) =>
+    invoke<AttachmentRecord>('restore_attachment', { payload }),
+
   listAttachments: (folderPath?: string | null) =>
     invoke<AttachmentRecord[]>('list_attachments', {
       folderPath: folderPath ?? null,
@@ -67,6 +75,26 @@ export const ipc = {
       oldFilePath,
       newTitle,
     }),
+
+  deleteNote: (filePath: string, vaultId?: string | null) =>
+    invoke<void>('delete_note', {
+      vaultId: vaultId ?? null,
+      filePath,
+    }),
+
+  moveNote: (
+    oldFilePath: string,
+    targetFolderPath: string | null,
+    vaultId?: string | null
+  ) =>
+    invoke<NoteDocument>('move_note', {
+      vaultId: vaultId ?? null,
+      oldFilePath,
+      targetFolderPath,
+    }),
+
+  upsertSyncedNote: (payload: UpsertSyncedNotePayload) =>
+    invoke<NoteDocument>('upsert_synced_note', { payload }),
 
   loadYjsState: (noteId: string, vaultId?: string | null) =>
     invoke<YjsPersistedState | null>('load_yjs_state', {

@@ -31,11 +31,14 @@ describe('attachmentSync', () => {
         content: '같은 포스터 재참조: ![포스터](assets/poster-11111111.png)',
       },
     ];
+    notes.push({ filePath: '선교회/자료/일정.md', content: '![예시](assets/example.png "제목")' });
     const assets = [
+      makeAsset('선교회/자료/assets/example.png', '6'.repeat(64)),
       makeAsset('선교회/assets/poster-11111111.png', '1'.repeat(64)),
       makeAsset('선교회/assets/guide-22222222.pdf', '2'.repeat(64)),
       makeAsset('선교회/assets/orphan-33333333.png', '3'.repeat(64)),
       makeAsset('개인/assets/secret-44444444.png', '4'.repeat(64)),
+      makeAsset('개인/assets/poster-11111111.png', '5'.repeat(64)),
     ];
 
     const localOnly: FolderSyncConfig = {
@@ -53,7 +56,7 @@ describe('attachmentSync', () => {
       updatedAt: 1,
     };
     const planned = planAttachmentSync(shared, notes, assets);
-    expect(planned.map((a) => a.sha256)).toEqual(['1'.repeat(64), '2'.repeat(64)]);
+    expect(planned.map((a) => a.sha256)).toEqual(['6'.repeat(64), '1'.repeat(64), '2'.repeat(64)]);
     expect(extractReferencedAssets(notes[0].content)).toEqual([
       'assets/poster-11111111.png',
       'assets/guide-22222222.pdf',

@@ -167,6 +167,27 @@ pub struct SyncPathsResult {
     pub removed_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertSyncedNotePayload {
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    pub id: String,
+    pub file_path: String,
+    pub title: String,
+    pub content: String,
+    pub status: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+}
+
 /// Distinguishes between an omitted JSON field (`Unchanged`), an explicit
 /// `null` (`Clear`), and a provided value (`Set(T)`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -425,6 +446,9 @@ impl VaultState {
             };
             let rel_path = frontmatter::relative_path(&self.root, &target);
 
+            if rel_path.split('/').any(|part| part.starts_with('.')) {
+                continue;
+            }
             match fs::read(&target) {
                 Ok(bytes) => {
                     if !target.is_file() {
@@ -467,6 +491,10 @@ impl VaultState {
 
     pub fn list_notes(&mut self) -> Result<Vec<NoteMeta>, VaultError> {
         Ok(db::list_notes(&self.conn)?)
+    }
+
+    pub fn list_note_documents(&mut self) -> Result<Vec<NoteDocument>, VaultError> {
+        Ok(db::list_note_documents(&self.conn)?)
     }
 
     pub fn read_note(&mut self, file_path: &str) -> Result<NoteDocument, VaultError> {
@@ -843,6 +871,12 @@ impl VaultState {
         self.search_notes_paginated(query, 50, 0)
     }
 
+    pub fn search_page(
+        &self, query: &str, limit: usize, offset: usize, after: Option<&SearchResult>,
+    ) -> Result<Vec<SearchResult>, VaultError> {
+        Ok(db::search_page(&self.conn, query, limit, offset, after)?)
+    }
+
     pub fn search_notes_paginated(
         &self,
         query: &str,
@@ -856,13 +890,32 @@ impl VaultState {
         Ok(db::get_backlinks(&self.conn, note_id)?)
     }
 
+    pub fn read_attachment_bytes(&self, vault_id: &str, rel_path: &str) -> Result<Vec<u8>, VaultError> {
+        self.check_vault_id(Some(vault_id))?;
+        let path = resolve_safe_path(&self.root, rel_path)?;
+        if path.parent().and_then(Path::file_name).and_then(|s| s.to_str()) != Some("assets")
+            || frontmatter::relative_path(&self.root, &path) != rel_path
+        {
+            return Err(VaultError::InvalidPath(rel_path.into()));
+        }
+        Ok(fs::read(path)?)
+    }
+
     pub fn save_attachment(
         &mut self,
         payload: SaveAttachmentPayload,
     ) -> Result<AttachmentRecord, VaultError> {
+        self.store_attachment(payload, false)
+    }
+
+    pub fn store_attachment(
+        &mut self,
+        payload: SaveAttachmentPayload,
+        restore: bool,
+    ) -> Result<AttachmentRecord, VaultError> {
         self.check_vault_id(payload.vault_id.as_deref())?;
         let (mut record, abs_target, supports_ocr) =
-            attachments::save_attachment_to_folder(&self.root, &mut self.conn, payload)?;
+            attachments::save_attachment_to_folder(&self.root, &mut self.conn, payload, restore)?;
         if supports_ocr {
             let accepted = self.ocr_worker.enqueue(OcrJob {
                 attachment_id: record.id.clone(),
@@ -1190,6 +1243,487 @@ impl VaultState {
         )?;
         Ok(())
     }
+
+    /// H-02 Fix: Safely moves the note file into `<vault_root>/.trash/` (recoverable on disk,
+    /// ignored by markdown indexing) and removes it from SQLite so deleted notes never resurrect.
+    pub fn delete_note(
+        &mut self,
+        vault_id: Option<&str>,
+        file_path: &str,
+    ) -> Result<(), VaultError> {
+        self.check_vault_id(vault_id)?;
+        let target = resolve_safe_path(&self.root, file_path)?;
+        let rel_path = frontmatter::relative_path(&self.root, &target);
+
+        validate_note_path(&rel_path)?;
+        let archive = if target.try_exists()? {
+            if !target.is_file() {
+                return Err(VaultError::InvalidPath(file_path.to_owned()));
+            }
+            let trash_dir = self.root.join(".trash");
+            fs::create_dir_all(&trash_dir)?;
+            if fs::canonicalize(&trash_dir)? != trash_dir {
+                return Err(VaultError::PathEscape("invalid trash directory".into()));
+            }
+            let archive = trash_dir.join(format!("{}-{}.md", now_millis(), Uuid::new_v4()));
+            fs::rename(&target, &archive)?;
+            Some(archive)
+        } else {
+            None
+        };
+
+        if let Err(err) = db::remove_note_by_path(&mut self.conn, &rel_path) {
+            if let Some(archive) = archive {
+                if !target.try_exists()? {
+                    fs::rename(archive, target)?;
+                }
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// H-03 Fix: Moves an existing note to `target_folder_path` while preserving its exact
+    /// `linknote_id` (UUID), frontmatter, and path-based wikilinks with full rollback journaling.
+    pub fn move_note(
+        &mut self,
+        vault_id: Option<&str>,
+        old_file_path: &str,
+        target_folder_path: Option<&str>,
+    ) -> Result<NoteDocument, VaultError> {
+        self.check_vault_id(vault_id)?;
+        let old_abs = resolve_safe_path(&self.root, old_file_path)?;
+        let old_rel = frontmatter::relative_path(&self.root, &old_abs);
+        validate_note_path(&old_rel)?;
+        let old_folder = db::derive_folder_path(&old_rel);
+
+        let clean_folder = match target_folder_path {
+            Some(f) if !f.trim().is_empty() => {
+                let trimmed = f.trim().trim_matches('/').trim_matches('\\');
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    let folder_abs = resolve_safe_path(&self.root, trimmed)?;
+                    fs::create_dir_all(&folder_abs)?;
+                    let folder_abs = resolve_safe_path(&self.root, trimmed)?;
+                    frontmatter::relative_path(&self.root, &folder_abs)
+                }
+            }
+            _ => String::new(),
+        };
+
+        if old_folder == clean_folder {
+            return self.read_note(&old_rel);
+        }
+
+        let old_bytes = fs::read(&old_abs).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VaultError::NotFound(old_file_path.to_string())
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
+        let old_hash = sha256_hex(&old_bytes);
+        let old_content = String::from_utf8(old_bytes)
+            .map_err(|_| VaultError::InvalidUtf8(old_file_path.to_string()))?;
+        let old_split = Frontmatter::split(&old_content);
+        let title = derive_title(&old_split.frontmatter, &old_rel, old_split.body);
+        let file_stem = Path::new(&old_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+
+        let mut new_rel = String::new();
+        let mut new_abs = PathBuf::new();
+        for attempt in 1usize..=10_000 {
+            let candidate_name = if attempt == 1 {
+                format!("{file_stem}.md")
+            } else {
+                format!("{file_stem} {attempt}.md")
+            };
+            let rel = if clean_folder.is_empty() {
+                candidate_name
+            } else {
+                format!("{clean_folder}/{candidate_name}")
+            };
+            let abs = resolve_safe_path(&self.root, &rel)?;
+            if abs == old_abs || !abs.exists() {
+                new_rel = rel;
+                new_abs = abs;
+                break;
+            }
+        }
+        if new_rel.is_empty() {
+            return Err(VaultError::Conflict(format!(
+                "unable to allocate target path in folder {clean_folder}"
+            )));
+        }
+
+        validate_note_path(&new_rel)?;
+        let had_existing_id = old_split.frontmatter.linknote_id().is_some();
+        let mut fm = old_split.frontmatter.clone();
+        let id = fm
+            .linknote_id()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        fm.set_linknote_id(&id);
+        let rendered_target = fm.render(old_split.body);
+        let new_hash = sha256_hex(rendered_target.as_bytes());
+        let updated_at = now_millis();
+
+        let old_no_ext = old_rel.strip_suffix(".md").unwrap_or(&old_rel).to_string();
+        let new_no_ext = new_rel.strip_suffix(".md").unwrap_or(&new_rel).to_string();
+
+        struct MoveBacklinkPlan {
+            abs_path: PathBuf,
+            rel_path: String,
+            original_content: String,
+            original_hash: String,
+            rewritten_content: String,
+            new_meta: NoteMeta,
+            new_body: String,
+            new_fm: Frontmatter,
+        }
+
+        let mut backlink_plans: Vec<MoveBacklinkPlan> = Vec::new();
+        for path in frontmatter::collect_markdown_files(&self.root)? {
+            if path == old_abs || path == new_abs {
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(VaultError::Io(err)),
+            };
+            let Ok(raw) = String::from_utf8(bytes.clone()) else {
+                continue;
+            };
+            let (rewritten, count) =
+                rewrite_wikilinks_in_markdown(&raw, &title, &title, &old_no_ext, &new_no_ext);
+            if count > 0 && raw != rewritten {
+                let rel_path = frontmatter::relative_path(&self.root, &path);
+                let orig_hash = sha256_hex(&bytes);
+                let rewritten_hash = sha256_hex(rewritten.as_bytes());
+                let (bl_meta, bl_body, bl_fm) =
+                    meta_from_content(&rel_path, &rewritten, rewritten_hash, updated_at);
+                backlink_plans.push(MoveBacklinkPlan {
+                    abs_path: path,
+                    rel_path,
+                    original_content: raw,
+                    original_hash: orig_hash,
+                    rewritten_content: rewritten,
+                    new_meta: bl_meta,
+                    new_body: bl_body,
+                    new_fm: bl_fm,
+                });
+            }
+        }
+
+        let data_dir = self
+            .db_path
+            .parent()
+            .ok_or_else(|| VaultError::InvalidPath("invalid index directory".into()))?;
+        let journal_path = rename_journal_path_for(data_dir, &self.vault_id);
+        let journal = RenameRollbackJournal {
+            vault_id: self.vault_id.clone(),
+            old_rel: old_rel.clone(),
+            new_rel: new_rel.clone(),
+            old_original_content: old_content.clone(),
+            old_original_hash: old_hash.clone(),
+            backlinks: backlink_plans
+                .iter()
+                .map(|p| RenameJournalBacklinkEntry {
+                    rel_path: p.rel_path.clone(),
+                    original_content: p.original_content.clone(),
+                    original_hash: p.original_hash.clone(),
+                })
+                .collect(),
+        };
+        let journal_json = serde_json::to_string(&journal)
+            .map_err(|e| VaultError::InvalidPath(format!("journal serialize error: {e}")))?;
+        atomic_write(&journal_path, &journal_json)?;
+
+        let note_meta = NoteMeta {
+            id,
+            file_path: new_rel.clone(),
+            title,
+            content_hash: new_hash,
+            updated_at,
+        };
+
+        let mut wrote_new = false;
+        let mut removed_old = false;
+        let mut modified_bl: Vec<usize> = Vec::new();
+
+        let exec_res = (|| -> Result<(), VaultError> {
+            let cur_bytes = fs::read(&old_abs)?;
+            if sha256_hex(&cur_bytes) != old_hash {
+                return Err(VaultError::Conflict(format!(
+                    "note modified concurrently during move: {old_rel}"
+                )));
+            }
+            if new_abs != old_abs && new_abs.exists() {
+                return Err(VaultError::Conflict(format!(
+                    "target note already exists: {new_rel}"
+                )));
+            }
+            atomic_write(&new_abs, &rendered_target)?;
+            wrote_new = true;
+
+            for (idx, plan) in backlink_plans.iter().enumerate() {
+                if sha256_hex(&fs::read(&plan.abs_path)?) != plan.original_hash {
+                    return Err(VaultError::Conflict(plan.rel_path.clone()));
+                }
+                atomic_write(&plan.abs_path, &plan.rewritten_content)?;
+                modified_bl.push(idx);
+            }
+
+            if new_abs != old_abs {
+                if sha256_hex(&fs::read(&old_abs)?) != old_hash {
+                    return Err(VaultError::Conflict(old_rel.clone()));
+                }
+                fs::remove_file(&old_abs)?;
+                removed_old = true;
+            }
+
+            let mut batch_upserts = Vec::with_capacity(1 + backlink_plans.len());
+            batch_upserts.push((
+                note_meta.clone(),
+                old_split.body.to_string(),
+                fm.clone(),
+            ));
+            for plan in &backlink_plans {
+                batch_upserts.push((
+                    plan.new_meta.clone(),
+                    plan.new_body.clone(),
+                    plan.new_fm.clone(),
+                ));
+            }
+            let stale = if !had_existing_id && new_abs != old_abs {
+                vec![old_rel.clone()]
+            } else {
+                Vec::new()
+            };
+            db::upsert_notes_batch(&mut self.conn, &batch_upserts, &stale)?;
+            Ok(())
+        })();
+
+        if let Err(err) = exec_res {
+            let mut clean = true;
+            for &idx in modified_bl.iter().rev() {
+                if atomic_write(&backlink_plans[idx].abs_path, &backlink_plans[idx].original_content)
+                    .is_err()
+                {
+                    clean = false;
+                }
+            }
+            if removed_old || (wrote_new && new_abs == old_abs) {
+                if atomic_write(&old_abs, &old_content).is_err() {
+                    clean = false;
+                }
+            }
+            if wrote_new && new_abs != old_abs && new_abs.exists() {
+                if fs::remove_file(&new_abs).is_err() {
+                    clean = false;
+                }
+            }
+            let mut affected = vec![old_rel, new_rel];
+            for &idx in &modified_bl {
+                affected.push(backlink_plans[idx].rel_path.clone());
+            }
+            if self.sync_paths(&affected).is_err() {
+                clean = false;
+            }
+            if clean {
+                let _ = fs::remove_file(&journal_path);
+            }
+            return Err(err);
+        }
+
+        let _ = fs::remove_file(&journal_path);
+        Ok(NoteDocument {
+            meta: note_meta,
+            content: old_split.body.to_string(),
+        })
+    }
+
+    /// H-06 & H-07 Fix: Atomically writes or updates a remotely synced note while strictly
+    /// preserving its remote `id`, checking `expected_hash` conflicts without falling back to
+    /// duplicate UUID creation, and persisting body + metadata in a single atomic file write.
+    pub fn upsert_synced_note(
+        &mut self,
+        payload: UpsertSyncedNotePayload,
+    ) -> Result<NoteDocument, VaultError> {
+        self.check_vault_id(payload.vault_id.as_deref())?;
+        let remote_id = payload.id.trim().to_string();
+        let mut id_check = Frontmatter::default();
+        id_check.set_linknote_id(&remote_id);
+        if id_check.linknote_id().as_deref() != Some(remote_id.as_str()) {
+            return Err(VaultError::InvalidPath("invalid remote note id".into()));
+        }
+        validate_note_path(&payload.file_path)?;
+        let prev_path_for_id = db::find_note_path_by_id(&self.conn, &remote_id)?;
+        let requested_abs = resolve_safe_path(&self.root, &payload.file_path)?;
+        if let Some(parent) = requested_abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let requested_abs = resolve_safe_path(&self.root, &payload.file_path)?;
+        let mut target_rel = frontmatter::relative_path(&self.root, &requested_abs);
+        validate_note_path(&target_rel)?;
+        let mut target_abs = requested_abs;
+
+        // Read existing file at target_abs (if any) — propagate IO/permission errors instead of
+        // misclassifying them as NotFound (H-07)!
+        let mut existing_target_bytes: Option<Vec<u8>> = match fs::read(&target_abs) {
+            Ok(b) => Some(b),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(VaultError::Io(err)),
+        };
+
+        // If a DIFFERENT note ID already occupies target_abs, allocate a non-colliding path
+        // so we never overwrite an unrelated local note!
+        if let Some(bytes) = existing_target_bytes.as_ref() {
+            let text = String::from_utf8_lossy(bytes);
+            let split = Frontmatter::split(&text);
+            if split.frontmatter.linknote_id().as_deref() != Some(&remote_id) {
+                let folder = db::derive_folder_path(&target_rel);
+                let stem = Path::new(&target_rel)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("동기화 노트");
+                let mut allocated = false;
+                for attempt in 2usize..=10_000 {
+                    let cand = if folder.is_empty() {
+                        format!("{stem} {attempt}.md")
+                    } else {
+                        format!("{folder}/{stem} {attempt}.md")
+                    };
+                    let cand_abs = resolve_safe_path(&self.root, &cand)?;
+                    if !cand_abs.exists() {
+                        target_rel = cand;
+                        target_abs = cand_abs;
+                        existing_target_bytes = None;
+                        allocated = true;
+                        break;
+                    }
+                }
+                if !allocated {
+                    return Err(VaultError::Conflict(format!(
+                        "unable to resolve path collision for synced note {remote_id}"
+                    )));
+                }
+            }
+        }
+
+        // A path change must validate the previous file before replacing it.
+        let previous = prev_path_for_id.as_deref()
+            .filter(|path| *path != target_rel)
+            .map(|path| resolve_safe_path(&self.root, path))
+            .transpose()?;
+        let original = match previous.as_ref() {
+            Some(path) => {
+                if existing_target_bytes.is_some() {
+                    return Err(VaultError::Conflict(target_rel));
+                }
+                Some(fs::read(path)?)
+            }
+            None => existing_target_bytes,
+        };
+        let original_hash = original.as_deref().map(sha256_hex);
+        if let Some(expected) = payload.expected_hash.as_deref() {
+            if original_hash.as_deref() != Some(expected) {
+                return Err(VaultError::Conflict(target_rel));
+            }
+        }
+
+        let mut fm = match original.as_deref() {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| VaultError::InvalidUtf8(target_rel.clone()))?;
+                let fm = Frontmatter::split(text).frontmatter;
+                if fm.linknote_id().as_deref() != Some(&remote_id) {
+                    return Err(VaultError::Conflict(target_rel));
+                }
+                fm
+            }
+            None => Frontmatter::default(),
+        };
+
+        let body_split = Frontmatter::split(&payload.content);
+        if body_split.has_frontmatter {
+            fm.merge_from(&body_split.frontmatter);
+        }
+
+        let clean_title = normalize_nfc(payload.title.trim());
+        let final_title = if clean_title.is_empty() {
+            "제목 없는 노트".to_string()
+        } else {
+            clean_title
+        };
+        let clean_status = normalize_nfc(payload.status.trim());
+
+        fm.set_linknote_id(&remote_id);
+        fm.set("title", &format!("\"{}\"", final_title.replace('"', "\\\"")));
+        if !clean_status.is_empty() {
+            fm.set(
+                "status",
+                &format!("\"{}\"", clean_status.replace('"', "\\\"")),
+            );
+        }
+        match payload.due_date.as_deref().map(str::trim) {
+            Some(d) if !d.is_empty() => fm.set("due_date", &format!("\"{d}\"")),
+            _ => {
+                fm.remove("due_date");
+                fm.remove("date");
+            }
+        }
+        match payload.assignee.as_deref().map(str::trim) {
+            Some(a) if !a.is_empty() => {
+                let ca = normalize_nfc(a);
+                fm.set("assignee", &format!("\"{}\"", ca.replace('"', "\\\"")));
+            }
+            _ => fm.remove("assignee"),
+        }
+        fm.set_tags(&payload.tags);
+
+        let body = body_split.body.to_string();
+        let file_content = fm.render(&body);
+
+        // Single atomic write for BOTH body and metadata (H-07)
+        atomic_write(&target_abs, &file_content)?;
+
+        if let Some(path) = previous {
+            let remove_result = (|| -> Result<(), VaultError> {
+                if fs::read(&path)? != original.as_deref().unwrap_or_default() {
+                    return Err(VaultError::Conflict(target_rel.clone()));
+                }
+                fs::remove_file(path)?;
+                Ok(())
+            })();
+            if let Err(err) = remove_result {
+                if fs::read(&target_abs)? == file_content.as_bytes() {
+                    fs::remove_file(&target_abs)?;
+                }
+                return Err(err);
+            }
+        }
+
+        let hash = sha256_hex(file_content.as_bytes());
+        let updated_at = if payload.updated_at > 0 {
+            payload.updated_at
+        } else {
+            now_millis()
+        };
+        let meta = NoteMeta {
+            id: remote_id,
+            file_path: target_rel,
+            title: derive_title(&fm, target_abs.to_string_lossy().as_ref(), &body),
+            content_hash: hash,
+            updated_at,
+        };
+        db::upsert_note_with_frontmatter(&mut self.conn, &meta, &body, &fm)?;
+
+        Ok(NoteDocument { meta, content: body })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1248,6 +1782,15 @@ pub(crate) fn recover_rename_journal_if_present(
     }
 
     let _ = fs::remove_file(journal_path);
+    Ok(())
+}
+
+fn validate_note_path(path: &str) -> Result<(), VaultError> {
+    if !path.to_ascii_lowercase().ends_with(".md")
+        || path.split(['/', '\\']).any(|part| part.starts_with('.'))
+    {
+        return Err(VaultError::InvalidPath(path.to_owned()));
+    }
     Ok(())
 }
 

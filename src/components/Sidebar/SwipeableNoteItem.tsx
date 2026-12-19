@@ -153,7 +153,7 @@ export function SwipeableNoteItem({
             onDelete();
           }}
           className="shrink-0 rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--danger-fg)] group-hover:opacity-100"
-          title="휴지통으로 이동 (30일간 복원 가능)"
+          title="휴지통으로 이동 (최대 30일 · Vault별 최근 100개)"
           aria-label={`${note.title} 삭제`}
         >
           <Trash2 className="h-3.5 w-3.5" />

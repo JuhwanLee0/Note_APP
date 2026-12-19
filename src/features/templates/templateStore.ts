@@ -1,16 +1,27 @@
 import { create } from 'zustand';
-import { useFolderSyncStore } from '../sync/folderSyncStore';
+import {
+  registerAccountChangeListener,
+  useFolderSyncStore,
+} from '../sync/folderSyncStore';
 import { spaceManifestManager } from '../sync/spaceManifest';
 import { DEFAULT_TEMPLATES } from './defaultTemplates';
 import type { NoteTemplate, TemplateCategory } from './templateEngine';
 
-const CUSTOM_TEMPLATES_KEY = 'linknote_custom_templates_v1';
+const LEGACY_CUSTOM_TEMPLATES_KEY = 'linknote_custom_templates_v1';
+const SCOPED_CUSTOM_TEMPLATES_PREFIX = 'linknote_custom_templates_v2:';
 
-function loadPersistedCustomTemplates(): NoteTemplate[] {
-  if (typeof localStorage === 'undefined') return [];
+export function templateAccountScopeKey(email: string | null | undefined): string {
+  const normalized = email?.trim().toLowerCase();
+  return normalized ? `acct:${normalized}` : 'local:anonymous';
+}
+
+function storageKeyForEmail(email: string | null | undefined): string {
+  return `${SCOPED_CUSTOM_TEMPLATES_PREFIX}${templateAccountScopeKey(email)}`;
+}
+
+function parseTemplateList(raw: string | null): NoteTemplate[] {
+  if (!raw) return [];
   try {
-    const raw = localStorage.getItem(CUSTOM_TEMPLATES_KEY);
-    if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
@@ -26,18 +37,54 @@ function loadPersistedCustomTemplates(): NoteTemplate[] {
   }
 }
 
-function savePersistedCustomTemplates(templates: NoteTemplate[]): void {
+function loadScopedTemplates(email: string | null | undefined): NoteTemplate[] {
+  if (typeof localStorage === 'undefined') return [];
+  const key = storageKeyForEmail(email);
+  try {
+    const existing = localStorage.getItem(key);
+    if (existing !== null) {
+      return parseTemplateList(existing);
+    }
+    // One-time safe migration of v1 legacy templates into anonymous scope ONLY
+    // (never auto-attach unscoped legacy templates to an arbitrary logged-in account).
+    const legacy = localStorage.getItem(LEGACY_CUSTOM_TEMPLATES_KEY);
+    if (legacy !== null) {
+      const migrated = parseTemplateList(legacy);
+      const anonKey = storageKeyForEmail(null);
+      if (localStorage.getItem(anonKey) === null) {
+        localStorage.setItem(anonKey, JSON.stringify(migrated));
+        localStorage.removeItem(LEGACY_CUSTOM_TEMPLATES_KEY);
+      }
+      return !email ? migrated : [];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function saveScopedTemplates(
+  email: string | null | undefined,
+  templates: NoteTemplate[]
+): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(CUSTOM_TEMPLATES_KEY, JSON.stringify(templates));
+    localStorage.setItem(storageKeyForEmail(email), JSON.stringify(templates));
   } catch {
     // ignore storage quota errors
   }
 }
 
-function publishTemplateToPersonalSpace(template: NoteTemplate): void {
+function publishTemplateToPersonalSpace(
+  accountEmail: string | null,
+  template: NoteTemplate
+): void {
   const { userEmail, personalSpaceId } = useFolderSyncStore.getState();
   if (!userEmail || !personalSpaceId) return;
+  // H-09 Invariant: Only publish when the template store's active account matches the signed-in user.
+  if (accountEmail?.trim().toLowerCase() !== userEmail.trim().toLowerCase()) {
+    return;
+  }
   spaceManifestManager.getOrCreateSession(personalSpaceId).upsertTemplate(template);
 }
 
@@ -51,8 +98,12 @@ export interface CreateTemplateInput {
 }
 
 interface TemplateStore {
-  /** Includes tombstones (`deletedAt !== null`) for multi-device deletion sync. */
+  activeAccountEmail: string | null;
+  /** Includes tombstones (`deletedAt !== null`) for multi-device deletion sync within this account scope. */
   customTemplates: NoteTemplate[];
+  switchAccount: (email: string | null) => void;
+  getAnonymousTemplateCount: () => number;
+  adoptAnonymousTemplatesIntoActiveAccount: () => number;
   getActiveCustomTemplates: () => NoteTemplate[];
   getAllTemplates: () => NoteTemplate[];
   createCustomTemplate: (input: CreateTemplateInput) => NoteTemplate;
@@ -67,8 +118,39 @@ interface TemplateStore {
   pushAllLocalTemplatesToSpace: (spaceId: string) => void;
 }
 
+const initialEmail = useFolderSyncStore.getState().userEmail ?? null;
+
 export const useTemplateStore = create<TemplateStore>((set, get) => ({
-  customTemplates: loadPersistedCustomTemplates(),
+  activeAccountEmail: initialEmail,
+  customTemplates: loadScopedTemplates(initialEmail),
+
+  switchAccount: (email) => {
+    const normalized = email?.trim().toLowerCase() || null;
+    const loaded = loadScopedTemplates(normalized);
+    set({
+      activeAccountEmail: normalized,
+      customTemplates: loaded,
+    });
+  },
+
+  getAnonymousTemplateCount: () => {
+    return loadScopedTemplates(null).filter((t) => !t.deletedAt).length;
+  },
+
+  adoptAnonymousTemplatesIntoActiveAccount: () => {
+    const currentEmail = get().activeAccountEmail;
+    if (!currentEmail) return 0;
+    const anonActive = loadScopedTemplates(null).filter((t) => !t.deletedAt);
+    if (anonActive.length === 0) return 0;
+    const adopted = get().importTemplates(
+      anonActive.map((t) => ({
+        ...t,
+        id: `tpl-${crypto.randomUUID().slice(0, 8)}`,
+      }))
+    );
+    saveScopedTemplates(null, []);
+    return adopted.length;
+  },
 
   getActiveCustomTemplates: () => {
     return get()
@@ -83,6 +165,7 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
 
   createCustomTemplate: (input) => {
     const now = Date.now();
+    const accountEmail = get().activeAccountEmail;
     const created: NoteTemplate = {
       id: `tpl-${crypto.randomUUID().slice(0, 8)}`,
       name: input.name.trim() || '새 템플릿',
@@ -96,9 +179,9 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
       deletedAt: null,
     };
     const next = [created, ...get().customTemplates];
-    savePersistedCustomTemplates(next);
+    saveScopedTemplates(accountEmail, next);
     set({ customTemplates: next });
-    publishTemplateToPersonalSpace(created);
+    publishTemplateToPersonalSpace(accountEmail, created);
     return created;
   },
 
@@ -106,6 +189,7 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
     const cur = get().customTemplates;
     const idx = cur.findIndex((t) => t.id === id);
     if (idx < 0) return null;
+    const accountEmail = get().activeAccountEmail;
     const existing = cur[idx];
     const updated: NoteTemplate = {
       ...existing,
@@ -121,9 +205,9 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
     };
     const next = [...cur];
     next[idx] = updated;
-    savePersistedCustomTemplates(next);
+    saveScopedTemplates(accountEmail, next);
     set({ customTemplates: next });
-    publishTemplateToPersonalSpace(updated);
+    publishTemplateToPersonalSpace(accountEmail, updated);
     return updated;
   },
 
@@ -131,6 +215,7 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
     const cur = get().customTemplates;
     const idx = cur.findIndex((t) => t.id === id);
     if (idx < 0) return;
+    const accountEmail = get().activeAccountEmail;
     const existing = cur[idx];
     const now = Math.max(Date.now(), (existing.updatedAt ?? 0) + 1);
     const tombstone: NoteTemplate = {
@@ -140,9 +225,9 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
     };
     const next = [...cur];
     next[idx] = tombstone;
-    savePersistedCustomTemplates(next);
+    saveScopedTemplates(accountEmail, next);
     set({ customTemplates: next });
-    publishTemplateToPersonalSpace(tombstone);
+    publishTemplateToPersonalSpace(accountEmail, tombstone);
   },
 
   duplicateAsCustom: (source) => {
@@ -158,6 +243,7 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
 
   importTemplates: (imported) => {
     if (imported.length === 0) return [];
+    const accountEmail = get().activeAccountEmail;
     const now = Date.now();
     const normalized: NoteTemplate[] = imported.map((t, idx) => ({
       ...t,
@@ -167,15 +253,20 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
       deletedAt: null,
     }));
     const next = [...normalized, ...get().customTemplates];
-    savePersistedCustomTemplates(next);
+    saveScopedTemplates(accountEmail, next);
     set({ customTemplates: next });
     for (const tpl of normalized) {
-      publishTemplateToPersonalSpace(tpl);
+      publishTemplateToPersonalSpace(accountEmail, tpl);
     }
     return normalized;
   },
 
   reconcileRemoteTemplates: (remote) => {
+    const signedInEmail = useFolderSyncStore.getState().userEmail?.trim().toLowerCase() || null;
+    if (!signedInEmail) return;
+    if (get().activeAccountEmail !== signedInEmail) {
+      get().switchAccount(signedInEmail);
+    }
     const byId = new Map<string, NoteTemplate>(
       get().customTemplates.map((t) => [t.id, t])
     );
@@ -191,12 +282,19 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
 
     if (changed) {
       const next = Array.from(byId.values());
-      savePersistedCustomTemplates(next);
+      saveScopedTemplates(signedInEmail, next);
       set({ customTemplates: next });
     }
   },
 
   pushAllLocalTemplatesToSpace: (spaceId) => {
+    const { userEmail, personalSpaceId } = useFolderSyncStore.getState();
+    const signedInEmail = userEmail?.trim().toLowerCase() || null;
+    // H-09 Invariant: Never push templates unless signed in to THIS personal space and account scope matches.
+    if (!signedInEmail || personalSpaceId !== spaceId) return;
+    if (get().activeAccountEmail !== signedInEmail) {
+      get().switchAccount(signedInEmail);
+    }
     const session = spaceManifestManager.getSession(spaceId);
     if (!session) return;
     const remoteById = new Map(session.getAllTemplates().map((t) => [t.id, t]));
@@ -208,3 +306,7 @@ export const useTemplateStore = create<TemplateStore>((set, get) => ({
     }
   },
 }));
+
+registerAccountChangeListener((nextEmail) => {
+  useTemplateStore.getState().switchAccount(nextEmail);
+});

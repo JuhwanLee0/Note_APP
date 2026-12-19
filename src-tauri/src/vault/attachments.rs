@@ -87,6 +87,7 @@ pub fn save_attachment_to_folder(
     vault_root: &Path,
     conn: &mut Connection,
     payload: SaveAttachmentPayload,
+    restore: bool,
 ) -> Result<(AttachmentRecord, std::path::PathBuf, bool), VaultError> {
     let note_abs = resolve_safe_path(vault_root, &payload.note_file_path)?;
     let note_rel = relative_path(vault_root, &note_abs);
@@ -95,7 +96,14 @@ pub fn save_attachment_to_folder(
     let (stem, ext) = sanitize_file_name(&payload.file_name)?;
     let sha256 = sha256_hex(&payload.bytes);
     let short_hash = &sha256[..8];
-    let file_name = if ext.is_empty() {
+    let file_name = if restore {
+        if payload.file_name.contains(['/', '\\', ':']) || payload.file_name.starts_with('.')
+            || matches!(ext.as_str(), "md" | "markdown")
+        {
+            return Err(VaultError::InvalidPath(payload.file_name));
+        }
+        payload.file_name
+    } else if ext.is_empty() {
         format!("{stem}-{short_hash}")
     } else {
         format!("{stem}-{short_hash}.{ext}")
@@ -113,7 +121,16 @@ pub fn save_attachment_to_folder(
         fs::create_dir_all(parent)?;
     }
     let abs_target = resolve_safe_path(vault_root, &rel_path)?;
-    atomic_write_bytes(&abs_target, &payload.bytes)?;
+    if relative_path(vault_root, &abs_target) != rel_path {
+        return Err(VaultError::InvalidPath(rel_path));
+    }
+    if abs_target.try_exists()? {
+        if fs::read(&abs_target)? != payload.bytes {
+            return Err(VaultError::Conflict(rel_path));
+        }
+    } else {
+        atomic_write_bytes(&abs_target, &payload.bytes)?;
+    }
 
     let (mime_type, supports_ocr) = infer_mime_type(&ext);
     let note_id: Option<String> = conn
@@ -222,4 +239,39 @@ pub fn list_attachments(
             .collect::<Result<Vec<_>, _>>()?
     };
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::VaultState;
+
+    #[test]
+    fn restore_preserves_asset_path_bytes_and_prevents_overwrite() {
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let root = temp.join("vault");
+        fs::create_dir_all(&root).unwrap();
+        {
+            let mut vault = VaultState::open_with_data_dir(&root, &temp.join("db")).unwrap();
+            let vault_id = vault.vault_id().to_string();
+            let mut payload = SaveAttachmentPayload {
+                vault_id: Some(vault_id.clone()),
+                note_file_path: "notes/doc.md".into(),
+                file_name: "saved.bin".into(),
+                bytes: vec![0, 255, 4],
+            };
+            let record = vault.store_attachment(payload.clone(), true).unwrap();
+            assert_eq!(record.rel_path, "notes/assets/saved.bin");
+            vault.store_attachment(payload.clone(), true).unwrap();
+            payload.bytes.push(9);
+            assert!(vault.store_attachment(payload, true).is_err());
+            assert_eq!(
+                vault.read_attachment_bytes(&vault_id, &record.rel_path).unwrap(),
+                vec![0, 255, 4]
+            );
+            assert!(vault.read_attachment_bytes("wrong", &record.rel_path).is_err());
+            assert!(vault.read_attachment_bytes(&vault_id, "notes/doc.md").is_err());
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
 }

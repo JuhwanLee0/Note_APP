@@ -22,7 +22,7 @@ interface ConnectionState {
 
 export class YjsRoom {
   private readonly ctx: DurableObjectState;
-  private readonly doc: Y.Doc;
+  private doc: Y.Doc;
   private readonly ready: Promise<void>;
   private dirty = false;
   private firstDirtyAt: number | null = null;
@@ -95,6 +95,11 @@ export class YjsRoom {
     message: string | ArrayBuffer,
   ): Promise<void> {
     await this.ready;
+    // Handshakes and compaction must not see tentative writes.
+    return this.ctx.blockConcurrencyWhile(() => this.applyMessage(ws, message));
+  }
+
+  private async applyMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message === "string") return;
 
     const decoded = decodeMessage(message);
@@ -139,12 +144,27 @@ export class YjsRoom {
       this.doc.off("update", captureUpdate);
 
       if (appliedUpdate) {
-        // Issue 21 Fix: Persist update to durable WAL BEFORE broadcasting so a
-        // crash before snapshot compaction cannot lose already-broadcast edits.
-        const persisted = await this.appendWalWithRetry(appliedUpdate);
-        if (!persisted) {
-          console.error("[YjsRoom] Failed to persist WAL update after retries");
-          await this.persistSnapshotWithRetry();
+        // Issue 21 & H-10 Fix: Persist update to durable WAL (or fallback snapshot) BEFORE
+        // broadcasting. If BOTH persistence paths fail, reload in-memory Y.Doc from durable
+        // storage, DO NOT broadcast unpersisted state to peers, and signal failure to sender.
+        let durablySaved = await this.appendWalWithRetry(appliedUpdate);
+        if (!durablySaved) {
+          console.error("[YjsRoom] Failed to persist WAL update after retries; attempting snapshot");
+          durablySaved = await this.persistSnapshotWithRetry();
+        }
+        if (!durablySaved) {
+          console.error("[YjsRoom] Both WAL and snapshot persistence failed; rolling back in-memory update");
+          this.doc.destroy();
+          this.doc = new Y.Doc();
+          this.walKeys = [];
+          // A failed reload rejects blockConcurrencyWhile and resets the room.
+          await this.loadSnapshot();
+          try {
+            ws.close(1011, "storage persistence failed");
+          } catch {
+            // socket already closed
+          }
+          return;
         }
         this.broadcastUpdate(appliedUpdate, ws);
         await this.scheduleCompaction();

@@ -486,3 +486,16 @@ describe("worker routing and permission enforcement", () => {
     expect(html).toContain("&lt;script&gt;");
   });
 });
+
+it("requires administrators for group, invite and ACL changes", async () => {
+  const { env, secret } = setupEnv();
+  const headers = await authHeader("alice", secret);
+  for (const path of ["groups", "invites", "folders/folder-a/permissions"]) {
+    const request = new Request(`https://sync.test/spaces/space-a/${path}`, {
+      method: path.endsWith("permissions") ? "PUT" : "POST",
+      headers,
+      body: JSON.stringify({ name: "test", role: "admin" }),
+    });
+    expect((await handleRequest(request, env)).status).toBe(403);
+  }
+});

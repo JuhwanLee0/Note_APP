@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useModalFocus } from './useModalFocus';
+import { useEffect, useState } from 'react';
 import { Check, Copy, Share2, X } from 'lucide-react';
 import { useFolderSyncStore } from '../../features/sync/folderSyncStore';
 import type { NoteDocument } from '../../types';
@@ -10,6 +11,12 @@ interface SharePublishModalProps {
 }
 
 export function SharePublishModal({ open, note, onClose }: SharePublishModalProps) {
+  if (!open || !note) return null;
+  return <ShareForm key={note.id} note={note} onClose={onClose} />;
+}
+
+function ShareForm({ note, onClose }: { note: NoteDocument; onClose: () => void }) {
+  const { titleId, dialogProps } = useModalFocus(true, onClose);
   const {
     serverUrl,
     authToken,
@@ -25,7 +32,11 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
   const [publishing, setPublishing] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  if (!open || !note) return null;
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   const publishToWorker = async () => {
     setError(null);
@@ -75,9 +86,12 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
 
   const copyLink = async () => {
     if (!publishedUrl || typeof navigator === 'undefined' || !navigator.clipboard) return;
-    await navigator.clipboard.writeText(publishedUrl);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard.writeText(publishedUrl);
+      setCopied(true);
+    } catch {
+      setError('링크를 복사하지 못했습니다.');
+    }
   };
 
   return (
@@ -87,6 +101,7 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
       onMouseDown={onClose}
     >
       <div
+        {...dialogProps}
         style={{ boxShadow: 'var(--shadow-modal)' }}
         className="w-full max-w-md rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5"
         onMouseDown={(e) => e.stopPropagation()}
@@ -94,12 +109,13 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Share2 className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--text-primary)]">
               읽기 전용 웹 공유 · {note.title}
             </h2>
           </div>
           <button
             type="button"
+            aria-label="닫기"
             onClick={onClose}
             className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
@@ -115,7 +131,12 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
           <span className="text-[var(--text-secondary)]">페이지 슬러그 (영문/숫자/-/_)</span>
           <input
             value={slug}
-            onChange={(e) => setSlug(e.target.value)}
+            disabled={publishing}
+            onChange={(e) => {
+              setSlug(e.target.value);
+              setPublishedUrl(null);
+              setCopied(false);
+            }}
             placeholder={`${defaultSpaceId}-${note.id}`}
             className="mt-1.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />

@@ -62,8 +62,12 @@ export function FolderSyncModal({
   const [spaceInput, setSpaceInput] = useState(defaultSpaceId);
   const [roleInput, setRoleInput] = useState<'reader' | 'editor' | 'admin'>('editor');
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [cloudCleanupDone, setCloudCleanupDone] = useState(false);
-  const [noteCloudCleanupDone, setNoteCloudCleanupDone] = useState(false);
+  const [cloudCleanupStatus, setCloudCleanupStatus] = useState<
+    'idle' | 'pending' | 'done' | 'failed'
+  >('idle');
+  const [noteCloudCleanupStatus, setNoteCloudCleanupStatus] = useState<
+    'idle' | 'pending' | 'done' | 'failed'
+  >('idle');
 
   const normFolder = folderPath !== null ? normalizeFolderPath(folderPath) : null;
   const config = normFolder !== null ? getFolderConfig(normFolder, activeVaultId) : null;
@@ -73,8 +77,16 @@ export function FolderSyncModal({
     const cfg = getFolderConfig(normFolder, activeVaultId);
     setSpaceInput(cfg.spaceId ?? defaultSpaceId);
     setRoleInput(cfg.role ?? 'editor');
-    setCloudCleanupDone(false);
-    vaultAdapter.listAttachments(normFolder).then(setAttachments).catch(() => setAttachments([]));
+    setCloudCleanupStatus('idle');
+    setNoteCloudCleanupStatus('idle');
+    let cancelled = false;
+    setAttachments([]);
+    void vaultAdapter.listAttachments().then(items => {
+      if (!cancelled) setAttachments(items);
+    }).catch(() => {
+      if (!cancelled) setAttachments([]);
+    });
+    return () => { cancelled = true; };
   }, [activeVaultId, defaultSpaceId, normFolder, getFolderConfig]);
 
   if (normFolder === null || !config) return null;
@@ -91,7 +103,11 @@ export function FolderSyncModal({
     ? isNoteExcluded(activeNote.id, activeVaultId)
     : false;
 
-  const plannedAssets = planAttachmentSync(config, folderNotes, attachments);
+  const plannedAssets = planAttachmentSync(config, folderNotes.filter(note => {
+    const cfg = getFolderConfig(deriveFolderPath(note.filePath), activeVaultId);
+    return !isNoteExcluded(note.id, activeVaultId) && cfg.syncMode !== 'local_only' &&
+      cfg.spaceId === config.spaceId;
+  }), attachments);
   const groupRoles = getFolderGroupRoles(normFolder, activeVaultId);
 
   const isLoggedIn = Boolean(userEmail);
@@ -210,7 +226,7 @@ export function FolderSyncModal({
                 aria-checked={activeNoteExcluded}
                 disabled={isExcluded}
                 onClick={() => {
-                  setNoteCloudCleanupDone(false);
+                  setNoteCloudCleanupStatus('idle');
                   void useNoteStore
                     .getState()
                     .toggleNoteExcluded(activeNote.id, !activeNoteExcluded);
@@ -228,24 +244,37 @@ export function FolderSyncModal({
             </div>
             {activeNoteExcluded && !isExcluded && (
               <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2 text-[11px]">
-                <span className="text-[var(--text-muted)]">
-                  {noteCloudCleanupDone
-                    ? '클라우드 사본 제거 요청 완료 (로컬 .md 유지됨)'
+                <span
+                  className={
+                    noteCloudCleanupStatus === 'failed'
+                      ? 'text-[var(--danger-fg)]'
+                      : 'text-[var(--text-muted)]'
+                  }
+                >
+                  {noteCloudCleanupStatus === 'done'
+                    ? '클라우드 사본 제거 요청 전송됨 (로컬 .md 유지)'
+                    : noteCloudCleanupStatus === 'failed'
+                    ? '요청 실패 · 연결 상태와 권한을 확인해 주세요'
                     : '이미 서버에 올라간 이 노트 사본도 제거할까요?'}
                 </span>
-                {!noteCloudCleanupDone && (
+                {noteCloudCleanupStatus !== 'done' && (
                   <button
                     type="button"
+                    disabled={noteCloudCleanupStatus === 'pending'}
                     onClick={async () => {
-                      await useNoteStore
+                      setNoteCloudCleanupStatus('pending');
+                      const { syncedToServer } = await useNoteStore
                         .getState()
-                        .toggleNoteExcluded(activeNote.id, true, { removeCloudCopy: true });
-                      setNoteCloudCleanupDone(true);
+                        .removeCloudCopyForNote(activeNote.id)
+                        .catch(() => ({ syncedToServer: false }));
+                      setNoteCloudCleanupStatus(syncedToServer ? 'done' : 'failed');
                     }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 py-0.5 font-medium text-[var(--text-secondary)] hover:border-[var(--danger-border)] hover:text-[var(--danger-fg)]"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 py-0.5 font-medium text-[var(--text-secondary)] hover:border-[var(--danger-border)] hover:text-[var(--danger-fg)] disabled:opacity-50"
                   >
                     <Trash2 className="h-3 w-3" />
-                    <span>클라우드 사본 제거</span>
+                    <span>
+                      {noteCloudCleanupStatus === 'pending' ? '제거 중...' : '클라우드 사본 제거'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -410,7 +439,7 @@ export function FolderSyncModal({
                     aria-checked={isExcluded}
                     disabled={isInheritedExclusion}
                     onClick={() => {
-                      setCloudCleanupDone(false);
+                      setCloudCleanupStatus('idle');
                       void useNoteStore
                         .getState()
                         .toggleFolderExcluded(normFolder, !isExcluded);
@@ -429,26 +458,37 @@ export function FolderSyncModal({
 
                 {isExcluded && !isInheritedExclusion && isLoggedIn && folderNotes.length > 0 && (
                   <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-[11px]">
-                    <span className="text-[var(--text-muted)]">
-                      {cloudCleanupDone
-                        ? '클라우드 사본 제거 요청 완료 (로컬 .md 유지됨)'
+                    <span
+                      className={
+                        cloudCleanupStatus === 'failed'
+                          ? 'text-[var(--danger-fg)]'
+                          : 'text-[var(--text-muted)]'
+                      }
+                    >
+                      {cloudCleanupStatus === 'done'
+                        ? '클라우드 사본 제거 요청 전송됨 (로컬 .md 유지)'
+                        : cloudCleanupStatus === 'failed'
+                        ? '요청 실패 · 연결 상태와 권한을 확인해 주세요'
                         : '이전에 클라우드에 올라간 사본도 제거할까요?'}
                     </span>
-                    {!cloudCleanupDone && (
+                    {cloudCleanupStatus !== 'done' && (
                       <button
                         type="button"
+                        disabled={cloudCleanupStatus === 'pending'}
                         onClick={async () => {
-                          await useNoteStore
+                          setCloudCleanupStatus('pending');
+                          const { syncedToServer } = await useNoteStore
                             .getState()
-                            .toggleFolderExcluded(normFolder, true, {
-                              removeCloudCopies: true,
-                            });
-                          setCloudCleanupDone(true);
+                            .removeCloudCopiesForFolder(normFolder)
+                            .catch(() => ({ syncedToServer: false }));
+                          setCloudCleanupStatus(syncedToServer ? 'done' : 'failed');
                         }}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 py-0.5 font-medium text-[var(--text-secondary)] hover:border-[var(--danger-border)] hover:text-[var(--danger-fg)]"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 py-0.5 font-medium text-[var(--text-secondary)] hover:border-[var(--danger-border)] hover:text-[var(--danger-fg)] disabled:opacity-50"
                       >
                         <Trash2 className="h-3 w-3" />
-                        <span>클라우드 사본 제거</span>
+                        <span>
+                          {cloudCleanupStatus === 'pending' ? '제거 중...' : '클라우드 사본 제거'}
+                        </span>
                       </button>
                     )}
                   </div>

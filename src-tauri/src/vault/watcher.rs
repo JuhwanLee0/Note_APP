@@ -53,8 +53,7 @@ impl VaultWatcher {
         watcher.watch(root, RecursiveMode::Recursive)?;
 
         thread::spawn(move || {
-            let debounce = Duration::from_millis(160);
-            let mut pending_since: Option<Instant> = None;
+            let mut window: Option<(Instant, Instant)> = None;
             let mut pending_paths: HashSet<String> = HashSet::new();
 
             loop {
@@ -62,26 +61,27 @@ impl VaultWatcher {
                     break;
                 }
 
-                match event_rx.recv_timeout(Duration::from_millis(60)) {
+                let wait = window.map_or(Duration::from_millis(60), |(first, last)| {
+                    remaining(first, last, Instant::now()).min(Duration::from_millis(60))
+                });
+                match event_rx.recv_timeout(wait) {
                     Ok(paths) => {
-                        for p in paths {
-                            pending_paths.insert(p);
-                        }
-                        pending_since = Some(Instant::now());
+                        pending_paths.extend(paths);
+                        let now = Instant::now();
+                        window.get_or_insert((now, now)).1 = now;
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        if let Some(since) = pending_since {
-                            if since.elapsed() >= debounce {
-                                pending_since = None;
-                                let mut batch: Vec<String> = pending_paths.drain().collect();
-                                batch.sort();
-                                if !batch.is_empty() {
-                                    on_change(batch);
-                                }
-                            }
-                        }
-                    }
+                    Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if let Some((first, last)) = window {
+                    if remaining(first, last, Instant::now()).is_zero() {
+                        window = None;
+                        let mut batch: Vec<String> = pending_paths.drain().collect();
+                        batch.sort();
+                        if !batch.is_empty() {
+                            on_change(batch);
+                        }
+                    }
                 }
             }
         });
@@ -116,4 +116,18 @@ fn is_relevant_vault_path(path: &Path) -> bool {
         ext.as_deref(),
         Some("md") | Some("png") | Some("jpg") | Some("jpeg") | Some("webp") | Some("pdf")
     ) || path.is_dir()
+}
+
+fn remaining(first: Instant, last: Instant, now: Instant) -> Duration {
+    let deadline = (first + Duration::from_secs(1)).min(last + Duration::from_millis(160));
+    deadline.saturating_duration_since(now)
+}
+
+#[test]
+fn debounce_limits_continuous_events_and_coalesces_bursts() {
+    let first = Instant::now();
+    let last = first + Duration::from_millis(950);
+    assert_eq!(remaining(first, first, first), Duration::from_millis(160));
+    assert_eq!(remaining(first, last, last), Duration::from_millis(50));
+    assert!(remaining(first, last, first + Duration::from_secs(1)).is_zero());
 }

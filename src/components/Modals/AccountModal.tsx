@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Check, Copy, Link2, LogOut, Plus, UserCheck, Users, X } from 'lucide-react';
-import { useFolderSyncStore } from '../../features/sync/folderSyncStore';
+import {
+  EmailVerificationRequiredError,
+  useFolderSyncStore,
+} from '../../features/sync/folderSyncStore';
+import { useTemplateStore } from '../../features/templates/templateStore';
 import { useNoteStore } from '../../stores/noteStore';
 
 interface AccountModalProps {
@@ -16,6 +20,8 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
     groups,
     invites,
     quickLogin,
+    requestLoginCode,
+    verifyLoginCode,
     createGroup,
     createInviteLink,
     joinInviteCode,
@@ -30,8 +36,59 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [otpInput, setOtpInput] = useState('');
+  const anonymousTemplateCount = useTemplateStore((s) => s.getAnonymousTemplateCount());
+  const adoptAnonymousTemplates = useTemplateStore(
+    (s) => s.adoptAnonymousTemplatesIntoActiveAccount
+  );
 
   if (!open) return null;
+
+  const handleRequestOtp = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const challenge = await requestLoginCode(emailInput);
+      setChallengeToken(challenge.challengeToken);
+      if (challenge.devCode) {
+        setOtpInput(challenge.devCode);
+        setFeedback(`개발 환경 인증 코드(${challenge.devCode})가 자동 입력되었습니다. 확인을 눌러 로그인하세요.`);
+      } else {
+        setFeedback('이메일로 발송된 6자리 인증 코드를 입력해 주세요.');
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : '인증 코드 요청에 실패했습니다.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    if (!challengeToken) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await verifyLoginCode({
+        email: emailInput,
+        code: otpInput,
+        challengeToken,
+        displayName: nameInput,
+      });
+      setChallengeToken(null);
+      setOtpInput('');
+      void useNoteStore.getState().syncActiveManifests();
+      const activeId = useNoteStore.getState().activeNoteId;
+      if (activeId) useNoteStore.getState().selectNote(activeId);
+      setFeedback(
+        `이메일 인증 완료! 개인 클라우드(${res.personalSpaceId})와 자동 동기화됩니다.`
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : '인증 코드 확인에 실패했습니다.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleLogin = async () => {
     setBusy(true);
@@ -52,7 +109,18 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
           : `계정 등록 완료! 오프라인 저장 후 온라인 연결 시 자동 동기화됩니다.${switchedNotice}`
       );
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : '로그인에 실패했습니다.');
+      if (err instanceof EmailVerificationRequiredError) {
+        // Production server requires 6-digit OTP verification -> seamlessly start OTP flow
+        try {
+          const challenge = await requestLoginCode(emailInput);
+          setChallengeToken(challenge.challengeToken);
+          setFeedback('보안을 위해 이메일로 발송된 6자리 인증 코드를 입력해 주세요.');
+        } catch (otpErr) {
+          setFeedback(otpErr instanceof Error ? otpErr.message : err.message);
+        }
+      } else {
+        setFeedback(err instanceof Error ? err.message : '로그인에 실패했습니다.');
+      }
     } finally {
       setBusy(false);
     }
@@ -107,6 +175,18 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
                 <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
                   개인 공간: {personalSpaceId} · OS 키체인 보호됨
                 </div>
+                {anonymousTemplateCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const count = adoptAnonymousTemplates();
+                      setFeedback(`비로그인 상태에서 만든 템플릿 ${count}개를 현재 계정으로 가져왔습니다.`);
+                    }}
+                    className="mt-1.5 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    비로그인 로컬 템플릿 {anonymousTemplateCount}개를 이 계정으로 가져오기 →
+                  </button>
+                )}
               </div>
               <button
                 type="button"
@@ -141,14 +221,45 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
               </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleLogin()}
-                className="mt-2.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-              >
-                {busy ? '연결 중...' : '이메일로 바로 시작'}
-              </button>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleLogin()}
+                  className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  {busy ? '연결 중...' : '이메일로 바로 시작'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleRequestOtp()}
+                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  인증 코드로 로그인
+                </button>
+              </div>
+              {challengeToken && (
+                <div className="mt-2.5 flex items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={otpInput}
+                    onChange={(e) => setOtpInput(e.target.value)}
+                    placeholder="6자리 인증 코드"
+                    className="w-36 rounded-lg border border-[var(--accent)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || otpInput.trim().length < 6}
+                    onClick={() => void handleVerifyOtp()}
+                    className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                  >
+                    코드 확인
+                  </button>
+                </div>
+              )}
             </>
           )}
         </section>

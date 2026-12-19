@@ -19,6 +19,7 @@ interface FsFileHandle {
 interface FsDirectoryHandle {
   kind: 'directory';
   name: string;
+  isSameEntry?: (other: FsDirectoryHandle) => Promise<boolean>;
   entries: () => AsyncIterableIterator<[string, FsFileHandle | FsDirectoryHandle]>;
   getDirectoryHandle: (name: string, options?: { create?: boolean }) => Promise<FsDirectoryHandle>;
   getFileHandle: (name: string, options?: { create?: boolean }) => Promise<FsFileHandle>;
@@ -29,8 +30,17 @@ type ShowDirectoryPickerFn = (options?: {
   mode?: 'read' | 'readwrite';
 }) => Promise<FsDirectoryHandle>;
 
+const VAULT_MARKER_FILE = '.linknote-vault-id';
 const handlesByPath = new Map<string, FsDirectoryHandle>();
+const vaultUuidByPath = new Map<string, string>();
 let activePathKey: string | null = null;
+
+export class BrowserFsWriteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BrowserFsWriteError';
+  }
+}
 
 export function isFileSystemAccessSupported(): boolean {
   return (
@@ -40,23 +50,79 @@ export function isFileSystemAccessSupported(): boolean {
   );
 }
 
+async function readOrCreateDirectoryVaultUuid(dir: FsDirectoryHandle): Promise<string> {
+  try {
+    const existing = await dir.getFileHandle(VAULT_MARKER_FILE, { create: false });
+    const text = (await (await existing.getFile()).text()).trim();
+    if (text && /^[a-zA-Z0-9_-]{8,64}$/.test(text)) {
+      return text;
+    }
+    throw new BrowserFsWriteError("Vault 식별자 파일을 확인하세요.");
+  } catch (err) {
+    if (!(err instanceof DOMException && err.name === "NotFoundError")) throw err;
+  }
+
+  const generated = `bfsv-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  try {
+    const marker = await dir.getFileHandle(VAULT_MARKER_FILE, { create: true });
+    const writable = await marker.createWritable();
+    await writable.write(generated);
+    await writable.close();
+  } catch {
+    // Read-only directory fallback: keep generated in-memory UUID
+  }
+  return generated;
+}
+
+/**
+ * H-12 Fix:
+ * - Deduplicates identical directory handles via `isSameEntry()` and `.linknote-vault-id`.
+ * - Disambiguates two distinct directories that share the same folder basename.
+ * - Does NOT mutate `activePathKey` prematurely before `initVault` flushes pending edits!
+ */
 export async function pickBrowserDirectory(): Promise<string | null> {
   if (!isFileSystemAccessSupported()) return null;
   try {
     const picker = (window as unknown as { showDirectoryPicker: ShowDirectoryPickerFn })
       .showDirectoryPicker;
     const handle = await picker({ mode: 'readwrite' });
-    const virtualPath = `로컬 폴더/${handle.name}`;
+
+    for (const [existingKey, existingHandle] of handlesByPath.entries()) {
+      if (typeof existingHandle.isSameEntry === 'function') {
+        try {
+          if (await existingHandle.isSameEntry(handle)) {
+            return existingKey;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const dirUuid = await readOrCreateDirectoryVaultUuid(handle);
+    // A copied marker must never rebind an active handle to another directory.
+    if ([...vaultUuidByPath.values()].includes(dirUuid)) {
+      throw new BrowserFsWriteError('다른 폴더와 Vault 식별자가 중복됩니다.');
+    }
+
+    const baseKey = `로컬 폴더/${handle.name}`;
+    let virtualPath = baseKey;
+    let suffix = 2;
+    while (handlesByPath.has(virtualPath)) virtualPath = `${baseKey} (${suffix++})`;
+
     handlesByPath.set(virtualPath, handle);
-    activePathKey = virtualPath;
+    vaultUuidByPath.set(virtualPath, dirUuid);
     return virtualPath;
   } catch (err) {
-    // User canceled the Finder picker (AbortError)
     if (err instanceof DOMException && err.name === 'AbortError') {
       return null;
     }
     throw err;
   }
+}
+
+export function getBrowserVaultIdForPath(rootPath: string): string | null {
+  return vaultUuidByPath.get(rootPath) ?? null;
 }
 
 export function setActiveBrowserDirPath(rootPath: string): boolean {
@@ -68,8 +134,13 @@ export function setActiveBrowserDirPath(rootPath: string): boolean {
   return false;
 }
 
-export function hasActiveBrowserDir(): boolean {
-  return activePathKey !== null && handlesByPath.has(activePathKey);
+export function hasActiveBrowserDir(targetPathKey?: string | null): boolean {
+  const key = targetPathKey ?? activePathKey;
+  return key !== null && handlesByPath.has(key);
+}
+
+export function getActiveBrowserDirKey(): string | null {
+  return activePathKey;
 }
 
 export interface BrowserMdFile {
@@ -92,26 +163,25 @@ async function walkDirectory(
     if (entry.kind === 'directory') {
       await walkDirectory(entry, rel, out);
     } else if (entry.kind === 'file' && name.toLowerCase().endsWith('.md')) {
-      try {
-        const file = await entry.getFile();
-        const rawContent = await file.text();
-        const title = name.replace(/\.md$/i, '');
-        out.push({
-          filePath: rel,
-          title,
-          rawContent,
-          updatedAt: file.lastModified || Date.now(),
-        });
-      } catch {
-        // Skip unreadable files
-      }
+      const file = await entry.getFile();
+      const rawContent = await file.text();
+      const title = name.replace(/\.md$/i, '');
+      out.push({
+        filePath: rel,
+        title,
+        rawContent,
+        updatedAt: file.lastModified || Date.now(),
+      });
     }
   }
 }
 
-export async function readAllMarkdownFromActiveBrowserDir(): Promise<BrowserMdFile[] | null> {
-  if (!activePathKey) return null;
-  const root = handlesByPath.get(activePathKey);
+export async function readAllMarkdownFromActiveBrowserDir(
+  targetPathKey?: string | null
+): Promise<BrowserMdFile[] | null> {
+  const key = targetPathKey ?? activePathKey;
+  if (!key) return null;
+  const root = handlesByPath.get(key);
   if (!root) return null;
   const files: BrowserMdFile[] = [];
   await walkDirectory(root, '', files);
@@ -128,45 +198,87 @@ async function resolveParentDir(
   const fileName = parts[parts.length - 1];
   let current = root;
   for (let i = 0; i < parts.length - 1; i += 1) {
-    try {
-      current = await current.getDirectoryHandle(parts[i], { create });
-    } catch {
-      return null;
-    }
+    current = await current.getDirectoryHandle(parts[i], { create });
   }
   return { dir: current, fileName };
 }
 
+/**
+ * H-04 & H-11 Fix: Writes Markdown to the bound browser directory handle AND reads it back
+ * to verify exact persistence on disk. Throws `BrowserFsWriteError` if writing or verification
+ * fails when a browser directory is active.
+ */
 export async function writeMarkdownToActiveBrowserDir(
   relPath: string,
-  content: string
+  content: string,
+  targetPathKey?: string | null,
+  expected?: string | null
 ): Promise<boolean> {
-  if (!activePathKey) return false;
-  const root = handlesByPath.get(activePathKey);
+  const key = targetPathKey ?? activePathKey;
+  if (!key) return false;
+  const root = handlesByPath.get(key);
   if (!root) return false;
+
   try {
     const resolved = await resolveParentDir(root, relPath, true);
-    if (!resolved) return false;
-    const fileHandle = await resolved.dir.getFileHandle(resolved.fileName, { create: true });
+    if (!resolved) {
+      throw new BrowserFsWriteError(`폴더 경로를 생성할 수 없습니다: ${relPath}`);
+    }
+    if (expected === null) {
+      try {
+        await resolved.dir.getFileHandle(resolved.fileName);
+        throw new BrowserFsWriteError(`이미 존재하는 파일입니다: ${relPath}`);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'NotFoundError')) throw err;
+      }
+    }
+    const fileHandle = await resolved.dir.getFileHandle(resolved.fileName, { create: typeof expected !== 'string' });
+    if (typeof expected === 'string' && (await (await fileHandle.getFile()).text()) !== expected) {
+      throw new BrowserFsWriteError(`외부에서 변경된 파일입니다. 폴더를 다시 열어 주세요: ${relPath}`);
+    }
     const writable = await fileHandle.createWritable();
     await writable.write(content);
     await writable.close();
+
+    const verifiedText = await (await fileHandle.getFile()).text();
+    if (verifiedText !== content) {
+      throw new BrowserFsWriteError(`디스크 저장 검증에 실패했습니다: ${relPath}`);
+    }
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (err instanceof BrowserFsWriteError) throw err;
+    throw new BrowserFsWriteError(
+      `로컬 폴더 파일 저장 실패 (${relPath}): ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 }
 
-export async function deleteMarkdownFromActiveBrowserDir(relPath: string): Promise<boolean> {
-  if (!activePathKey) return false;
-  const root = handlesByPath.get(activePathKey);
+export async function deleteMarkdownFromActiveBrowserDir(
+  relPath: string,
+  targetPathKey?: string | null,
+  expected?: string
+): Promise<boolean> {
+  const key = targetPathKey ?? activePathKey;
+  if (!key) return false;
+  const root = handlesByPath.get(key);
   if (!root) return false;
   try {
     const resolved = await resolveParentDir(root, relPath, false);
-    if (!resolved) return false;
+    if (!resolved) throw new BrowserFsWriteError('잘못된 파일 경로입니다.');
+    if (expected !== undefined) {
+      const handle = await resolved.dir.getFileHandle(resolved.fileName);
+      if ((await (await handle.getFile()).text()) !== expected) {
+        throw new BrowserFsWriteError(`외부에서 변경된 파일입니다: ${relPath}`);
+      }
+    }
     await resolved.dir.removeEntry(resolved.fileName);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'NotFoundError') {
+      return true;
+    }
+    throw new BrowserFsWriteError(
+      `로컬 폴더 파일 삭제 실패 (${relPath}): ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 }

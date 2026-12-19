@@ -560,7 +560,10 @@ fn saves_attachments_inside_note_folder_and_indexes_background_ocr() {
     let mut found_ocr = false;
     for _ in 0..40 {
         let list = vault.list_attachments(Some("선교회")).unwrap();
-        if list.first().map(|a| a.ocr_status.as_str()) == Some("done") {
+        // The worker commits status before updating the separate search index.
+        if list.first().map(|a| a.ocr_status.as_str()) == Some("done")
+            && !vault.search_notes("청년선교대회").unwrap().is_empty()
+        {
             found_ocr = true;
             break;
         }
@@ -1253,4 +1256,147 @@ fn medium_20_reopen_recovers_interrupted_rename_from_rollback_journal() {
     let backlinks = reopened.get_backlinks(&target.note.id).unwrap();
     assert_eq!(backlinks.len(), 1);
     assert_eq!(backlinks[0].source_file_path, "회의록.md");
+}
+
+#[test]
+fn carbon_h02_h03_h06_h07_m10_m11_delete_move_upsert_and_batch_read() {
+    use crate::vault::UpsertSyncedNotePayload;
+
+    let env = TempEnv::new();
+    let mut vault = env.open();
+    let vid = vault.vault_id().to_string();
+
+    // H-03: Create note in folder A + referencing note, move to folder B -> UUID & backlink preserved!
+    let created = vault
+        .create_note(CreateNotePayload {
+            vault_id: Some(vid.clone()),
+            folder_path: Some("폴더A".into()),
+            title: "이동노트".into(),
+            content: Some("# 이동노트\n\n원본 본문".into()),
+        })
+        .unwrap();
+    let ref_note = vault
+        .create_note(CreateNotePayload {
+            vault_id: Some(vid.clone()),
+            folder_path: None,
+            title: "참조자".into(),
+            content: Some("# 참조자\n\n경로 링크 [[폴더A/이동노트]]".into()),
+        })
+        .unwrap();
+
+    let moved = vault
+        .move_note(Some(&vid), &created.meta.file_path, Some("폴더B"))
+        .unwrap();
+    assert_eq!(moved.meta.id, created.meta.id);
+    assert_eq!(moved.meta.file_path, "폴더B/이동노트.md");
+    assert!(!env.vault_dir.join("폴더A/이동노트.md").exists());
+    assert!(env.vault_dir.join("폴더B/이동노트.md").exists());
+    let ref_reloaded = vault.read_note(&ref_note.meta.file_path).unwrap();
+    assert!(ref_reloaded.content.contains("[[폴더B/이동노트]]"));
+
+    // H-06 & H-07: Upsert remote synced note preserving exact web `note-<uuid>` ID & metadata atomically
+    let remote_id = "note-94f2670d-a7a1-4576-8a6b-159bee0d40f3";
+    let synced = vault
+        .upsert_synced_note(UpsertSyncedNotePayload {
+            vault_id: Some(vid.clone()),
+            id: remote_id.into(),
+            file_path: "회의록/원격동기화.md".into(),
+            title: "원격동기화".into(),
+            content: "# 원격동기화\n\n동기화 본문".into(),
+            status: "진행중".into(),
+            due_date: Some("2026-12-31".into()),
+            assignee: Some("이팀장".into()),
+            tags: vec!["동기화".into()],
+            updated_at: 1_700_000_000_000,
+            expected_hash: None,
+        })
+        .unwrap();
+    assert_eq!(synced.meta.id, remote_id);
+    let metas = vault.list_note_metadata(Some("회의록")).unwrap();
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].note_id, remote_id);
+    assert_eq!(metas[0].status, "진행중");
+
+    // H-07: Stale expected_hash returns VaultError::Conflict instead of creating a duplicate note
+    let conflict_err = vault.upsert_synced_note(UpsertSyncedNotePayload {
+        vault_id: Some(vid.clone()),
+        id: remote_id.into(),
+        file_path: "회의록/원격동기화.md".into(),
+        title: "원격동기화".into(),
+        content: "충돌 시도".into(),
+        status: "완료".into(),
+        due_date: None,
+        assignee: None,
+        tags: vec![],
+        updated_at: 1_700_000_001_000,
+        expected_hash: Some("stale-hash".into()),
+    });
+    assert!(matches!(conflict_err, Err(VaultError::Conflict(_))));
+
+    // M-10: Batch list_note_documents returns all 3 notes in one query
+    let all_docs = vault.list_note_documents().unwrap();
+    assert_eq!(all_docs.len(), 3);
+
+    // H-02: delete_note moves file to .trash and note NEVER resurrects after vault reopen
+    vault
+        .delete_note(Some(&vid), "폴더B/이동노트.md")
+        .unwrap();
+    assert!(!env.vault_dir.join("폴더B/이동노트.md").exists());
+    assert!(env.vault_dir.join(".trash").exists());
+    drop(vault);
+
+    let mut reopened = env.open();
+    let reopened_docs = reopened.list_note_documents().unwrap();
+    assert_eq!(reopened_docs.len(), 2);
+    assert!(reopened_docs.iter().all(|d| d.meta.id != created.meta.id));
+}
+
+#[test]
+fn batch_read_preserves_body_and_ignores_trash_events() {
+    let env = TempEnv::new();
+    let body = "Cafe\u{0301} body";
+    fs::write(env.vault_dir.join("local.md"), body).unwrap();
+    let mut vault = env.open();
+    assert_eq!(vault.list_note_documents().unwrap()[0].content, body);
+    vault.delete_note(None, "local.md").unwrap();
+    let trash = fs::read_dir(env.vault_dir.join(".trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_to_string(trash.path()).unwrap(), body);
+    let event = format!(".trash/{}", trash.file_name().to_string_lossy());
+    vault.sync_paths(&[event]).unwrap();
+    assert_eq!(vault.note_count().unwrap(), 0);
+}
+
+#[test]
+fn remote_move_checks_source_hash_and_preserves_local_markdown() {
+    let env = TempEnv::new();
+    fs::write(env.vault_dir.join("local.md"), "local content").unwrap();
+    let mut vault = env.open();
+    let mut payload = crate::vault::UpsertSyncedNotePayload {
+        vault_id: None,
+        id: Uuid::new_v4().to_string(),
+        file_path: "local.md".into(),
+        title: "Remote".into(),
+        content: "remote".into(),
+        status: "open".into(),
+        due_date: None,
+        assignee: None,
+        tags: vec![],
+        updated_at: 0,
+        expected_hash: None,
+    };
+    let synced = vault.upsert_synced_note(payload.clone()).unwrap();
+    assert_ne!(synced.meta.file_path, "local.md");
+    assert_eq!(fs::read_to_string(env.vault_dir.join("local.md")).unwrap(), "local content");
+    let source = env.vault_dir.join(&synced.meta.file_path);
+    let edited = fs::read_to_string(&source).unwrap() + " extra";
+    fs::write(&source, &edited).unwrap();
+    payload.expected_hash = Some(synced.meta.content_hash);
+    payload.file_path = "moved.md".into();
+    assert!(matches!(vault.upsert_synced_note(payload), Err(VaultError::Conflict(_))));
+    assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+    assert!(!env.vault_dir.join("moved.md").exists());
 }

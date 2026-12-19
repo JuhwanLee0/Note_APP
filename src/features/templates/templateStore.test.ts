@@ -1,3 +1,4 @@
+import { useFolderSyncStore } from '../sync/folderSyncStore';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_TEMPLATES } from './defaultTemplates';
 import {
@@ -82,6 +83,8 @@ describe('Template gallery, custom CRUD, import/export, and remote sync', () => 
   });
 
   it('reconciles remote custom templates via LWW timestamp including deletions', () => {
+    useFolderSyncStore.setState({ userEmail: 'owner@example.com' });
+    useTemplateStore.getState().switchAccount('owner@example.com');
     const t1 = useTemplateStore.getState().createCustomTemplate({
       name: '로컬 초안',
       content: '# 로컬',

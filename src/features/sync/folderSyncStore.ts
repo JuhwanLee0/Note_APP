@@ -92,12 +92,39 @@ const DEFAULT_PERSISTED: PersistedSyncState = {
 
 let hydrateInFlight: Promise<void> | null = null;
 const logoutCleanupListeners = new Set<() => void>();
+const accountChangeListeners = new Set<(email: string | null) => void>();
+
+export class EmailVerificationRequiredError extends Error {
+  constructor(message = '이메일 인증 코드가 필요합니다.') {
+    super(message);
+    this.name = 'EmailVerificationRequiredError';
+  }
+}
 
 export function registerLogoutCleanup(listener: () => void): () => void {
   logoutCleanupListeners.add(listener);
   return () => {
     logoutCleanupListeners.delete(listener);
   };
+}
+
+export function registerAccountChangeListener(
+  listener: (email: string | null) => void
+): () => void {
+  accountChangeListeners.add(listener);
+  return () => {
+    accountChangeListeners.delete(listener);
+  };
+}
+
+function notifyAccountChange(email: string | null): void {
+  for (const listener of accountChangeListeners) {
+    try {
+      listener(email);
+    } catch {
+      // ignore listener errors
+    }
+  }
 }
 
 export function normalizeFolderPath(folderPath: string): string {
@@ -305,6 +332,19 @@ interface FolderSyncStore extends PersistedSyncState {
   isVaultAutoSyncEnabled: (vaultId?: string | null) => boolean;
   hydrateAuthToken: (serverUrl?: string) => Promise<void>;
   setAuthToken: (token: string) => Promise<void>;
+  requestLoginCode: (
+    email: string
+  ) => Promise<{ challengeToken: string; expiresAt: number; devCode?: string }>;
+  verifyLoginCode: (params: {
+    email: string;
+    code: string;
+    challengeToken: string;
+    displayName?: string;
+  }) => Promise<{
+    personalSpaceId: string;
+    ownedTeamSpaceId: string;
+    previousVaultEmail: string | null;
+  }>;
   quickLogin: (
     email: string,
     displayName?: string
@@ -492,11 +532,47 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
       }
     },
 
-    quickLogin: async (rawEmail, displayName) => {
+    requestLoginCode: async (rawEmail) => {
       const email = rawEmail.trim().toLowerCase();
-      if (!email || !email.includes('@')) {
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         throw new Error('올바른 이메일 주소를 입력해 주세요.');
       }
+      const base = get().serverUrl.trim().replace(/\/+$/, '');
+      const res = await fetch(`${base}/auth/request-code`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      if (!res.ok) {
+        let msg = `인증 코드 요청 실패 (HTTP ${res.status})`;
+        try {
+          const errData = (await res.json()) as { error?: string };
+          if (errData?.error) msg = errData.error;
+        } catch {
+          // ignore parse error
+        }
+        throw new Error(msg);
+      }
+      return (await res.json()) as {
+        challengeToken: string;
+        expiresAt: number;
+        devCode?: string;
+      };
+    },
+
+    verifyLoginCode: async ({ email: rawEmail, code, challengeToken, displayName }) => {
+      const email = rawEmail.trim().toLowerCase();
+      const trimmedCode = code.trim();
+      if (!email || !trimmedCode || !challengeToken) {
+        throw new Error('이메일과 6자리 인증 코드를 입력해 주세요.');
+      }
+
+      // Tear down previous account state cleanly before switching users (M-08 & H-09)
+      const prevUserEmail = get().userEmail;
+      if (prevUserEmail && prevUserEmail !== email) {
+        await get().logout();
+      }
+
       const name = displayName?.trim() || email.split('@')[0];
       const base = get().serverUrl.trim().replace(/\/+$/, '');
       const activeVaultId = get().activeVaultId;
@@ -504,7 +580,93 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
         ? get().lastSyncedEmailByVault[activeVaultId] ?? null
         : null;
 
-      const buildVaultTrackingPatch = () => {
+      const res = await fetch(`${base}/auth/verify-code`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          code: trimmedCode,
+          challengeToken,
+          displayName: name,
+        }),
+      });
+      if (!res.ok) {
+        let msg = `인증 코드 확인 실패 (HTTP ${res.status})`;
+        try {
+          const errData = (await res.json()) as { error?: string };
+          if (errData?.error) msg = errData.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+
+      const data = (await res.json()) as {
+        personalSpaceId: string;
+        ownedTeamSpaceId?: string;
+        token: string;
+        displayName: string;
+      };
+      await get().setAuthToken(data.token);
+
+      const nextVaultAutoSync = { ...get().vaultAutoSync };
+      const nextLastEmails = { ...get().lastSyncedEmailByVault };
+      let nextPrimary = get().primarySyncedVaultId;
+      if (activeVaultId) {
+        nextVaultAutoSync[activeVaultId] = true;
+        nextLastEmails[activeVaultId] = email;
+        if (!nextPrimary) nextPrimary = activeVaultId;
+      }
+
+      const ownedTeam = data.ownedTeamSpaceId || `team-${data.personalSpaceId.replace(/^personal-/, '')}`;
+      const curDefaultSpace = get().defaultSpaceId;
+      const nextDefaultSpace =
+        !curDefaultSpace ||
+        curDefaultSpace === 'team-space' ||
+        (prevUserEmail && prevUserEmail !== email && curDefaultSpace.startsWith('team-'))
+          ? ownedTeam
+          : curDefaultSpace;
+
+      const patch = {
+        userEmail: email,
+        userName: data.displayName || name,
+        personalSpaceId: data.personalSpaceId,
+        defaultSpaceId: nextDefaultSpace,
+        vaultAutoSync: nextVaultAutoSync,
+        lastSyncedEmailByVault: nextLastEmails,
+        primarySyncedVaultId: nextPrimary,
+      };
+      persistFrom(patch);
+      set({ ...patch, syncStatus: 'synced', pendingVaultSyncPrompt: null });
+      notifyAccountChange(email);
+
+      return {
+        personalSpaceId: data.personalSpaceId,
+        ownedTeamSpaceId: ownedTeam,
+        previousVaultEmail,
+      };
+    },
+
+    quickLogin: async (rawEmail, displayName) => {
+      const email = rawEmail.trim().toLowerCase();
+      if (!email || !email.includes('@')) {
+        throw new Error('올바른 이메일 주소를 입력해 주세요.');
+      }
+      const name = displayName?.trim() || email.split('@')[0];
+      const base = get().serverUrl.trim().replace(/\/+$/, '');
+
+      // M-08 & H-09 Fix: Cleanly clear previous account's credentials/sessions before switching accounts
+      const prevUserEmail = get().userEmail;
+      if (prevUserEmail && prevUserEmail !== email) {
+        await get().logout();
+      }
+
+      const activeVaultId = get().activeVaultId;
+      const previousVaultEmail = activeVaultId
+        ? get().lastSyncedEmailByVault[activeVaultId] ?? null
+        : null;
+
+      const buildVaultTrackingPatch = (ownedTeamSpaceId?: string) => {
         const nextVaultAutoSync = { ...get().vaultAutoSync };
         const nextLastEmails = { ...get().lastSyncedEmailByVault };
         let nextPrimary = get().primarySyncedVaultId;
@@ -513,54 +675,86 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
           nextLastEmails[activeVaultId] = email;
           if (!nextPrimary) nextPrimary = activeVaultId;
         }
+        const curDefaultSpace = get().defaultSpaceId;
+        const nextDefaultSpace =
+          ownedTeamSpaceId &&
+          (!curDefaultSpace ||
+            curDefaultSpace === 'team-space' ||
+            (prevUserEmail && prevUserEmail !== email && curDefaultSpace.startsWith('team-')))
+            ? ownedTeamSpaceId
+            : curDefaultSpace;
         return {
+          defaultSpaceId: nextDefaultSpace,
           vaultAutoSync: nextVaultAutoSync,
           lastSyncedEmailByVault: nextLastEmails,
           primarySyncedVaultId: nextPrimary,
         };
       };
 
+      let res: Response;
       try {
-        const res = await fetch(`${base}/auth/quick-login`, {
+        res = await fetch(`${base}/auth/quick-login`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email, displayName: name }),
         });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            personalSpaceId: string;
-            token: string;
-            displayName: string;
-          };
-          await get().setAuthToken(data.token);
-          const patch = {
-            userEmail: email,
-            userName: data.displayName || name,
-            personalSpaceId: data.personalSpaceId,
-            ...buildVaultTrackingPatch(),
-          };
-          persistFrom(patch);
-          set({ ...patch, syncStatus: 'synced', pendingVaultSyncPrompt: null });
-          return {
-            personalSpaceId: data.personalSpaceId,
-            mode: 'server',
-            previousVaultEmail,
-          };
-        }
       } catch {
-        // Offline / local preview fallback: assign deterministic personal space
+        // Genuine network error (offline / local server unreachable): clear any stale token
+        // and create a local-only offline profile.
+        await get().setAuthToken('');
+        const personalSpaceId = `personal-${simpleHashHex(email)}`;
+        const patch = {
+          userEmail: email,
+          userName: name,
+          personalSpaceId,
+          ...buildVaultTrackingPatch(`team-${simpleHashHex(email)}`),
+        };
+        persistFrom(patch);
+        set({ ...patch, syncStatus: 'offline', pendingVaultSyncPrompt: null });
+        notifyAccountChange(email);
+        return { personalSpaceId, mode: 'offline', previousVaultEmail };
       }
 
-      const personalSpaceId = `personal-${simpleHashHex(email)}`;
+      // M-08 Fix: NEVER treat an HTTP server rejection (400/401/403/500) as a valid offline login!
+      if (!res.ok) {
+        let errCode: string | undefined;
+        let errMsg = `로그인 실패 (HTTP ${res.status})`;
+        try {
+          const errBody = (await res.json()) as { error?: string; code?: string };
+          errCode = errBody?.code;
+          if (errBody?.error) errMsg = errBody.error;
+        } catch {
+          // ignore
+        }
+        if (res.status === 403 && errCode === 'EMAIL_VERIFICATION_REQUIRED') {
+          throw new EmailVerificationRequiredError(
+            '운영 서버에서는 이메일 6자리 인증 코드가 필요합니다.'
+          );
+        }
+        throw new Error(errMsg);
+      }
+
+      const data = (await res.json()) as {
+        personalSpaceId: string;
+        ownedTeamSpaceId?: string;
+        token: string;
+        displayName: string;
+      };
+      await get().setAuthToken(data.token);
       const patch = {
         userEmail: email,
-        userName: name,
-        personalSpaceId,
-        ...buildVaultTrackingPatch(),
+        userName: data.displayName || name,
+        personalSpaceId: data.personalSpaceId,
+        ...buildVaultTrackingPatch(data.ownedTeamSpaceId),
       };
       persistFrom(patch);
-      set({ ...patch, pendingVaultSyncPrompt: null });
-      return { personalSpaceId, mode: 'offline', previousVaultEmail };
+      set({ ...patch, syncStatus: 'synced', pendingVaultSyncPrompt: null });
+      notifyAccountChange(email);
+      return {
+        personalSpaceId: data.personalSpaceId,
+        mode: 'server',
+        previousVaultEmail,
+      };
     },
 
     logout: async () => {
@@ -568,6 +762,7 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
       const patch = { userEmail: null, personalSpaceId: null };
       persistFrom(patch);
       set({ ...patch, syncStatus: 'offline', pendingVaultSyncPrompt: null });
+      notifyAccountChange(null);
       for (const listener of logoutCleanupListeners) {
         try {
           listener();
@@ -882,10 +1077,19 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
       const folders = { ...get().folders };
 
       if (excluded) {
+        // H-08 Fix: Capture previous remote spaceId BEFORE flipping to local_only so
+        // deferred "클라우드 사본 제거" still knows which remote space to tombstone!
+        const priorCfg = get().getFolderConfig(norm, vaultId);
+        const priorSpaceId =
+          priorCfg.spaceId ??
+          get().folders[key]?.previousSpaceId ??
+          get().personalSpaceId ??
+          null;
         folders[key] = {
           folderPath: norm,
           syncMode: 'local_only',
           spaceId: null,
+          previousSpaceId: priorSpaceId,
           folderId: norm || 'root',
           role: 'editor',
           excluded: true,

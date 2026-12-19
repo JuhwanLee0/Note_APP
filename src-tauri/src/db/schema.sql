@@ -9,6 +9,12 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS notes_title ON notes(title);
 
+-- Search normalizes Unicode, but the editor needs the original body verbatim.
+CREATE TABLE IF NOT EXISTS note_bodies (
+    note_id TEXT PRIMARY KEY NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    body TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     note_id UNINDEXED,
     title,

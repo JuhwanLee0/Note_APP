@@ -30,7 +30,7 @@ import {
   WikiLinkExtension,
   preprocessWikiLinksForEditor,
 } from './WikiLinkExtension';
-import { MarkdownImageExtension } from './MarkdownImageExtension';
+import { AttachmentImage, readEditorAsset } from './AttachmentImage';
 import { renderTemplate, type NoteTemplate } from '../../features/templates/templateEngine';
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import { useNoteStore } from '../../stores/noteStore';
@@ -40,6 +40,7 @@ interface NoteEditorProps {
   note: NoteDocument;
   allNotes: NoteDocument[];
   templates: NoteTemplate[];
+  readOnly?: boolean;
   onSaveMarkdown: (markdown: string, noteId: string) => Promise<void> | void;
   onClickWikiLink: (targetText: string) => void;
   onRegisterFlush?: (flusher: (() => Promise<void>) | null) => void;
@@ -58,11 +59,14 @@ export function NoteEditor({
   note,
   allNotes,
   templates,
+  readOnly = false,
   onSaveMarkdown,
   onClickWikiLink,
   onRegisterFlush,
 }: NoteEditorProps) {
   const isComposingRef = useRef(false);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const saveTimerRef = useRef<number | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
   const lastLocalMarkdownRef = useRef<string>(note.content);
@@ -70,6 +74,7 @@ export function NoteEditor({
   const isHydratingRef = useRef<boolean>(false);
   const pendingSaveRef = useRef<{ noteId: string; markdown: string } | null>(null);
   const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
+  const savingRef = useRef(false);
   const hasDeferredRemoteRef = useRef<boolean>(false);
   const [remoteSyncTick, setRemoteSyncTick] = useState(0);
   const onSaveMarkdownRef = useRef(onSaveMarkdown);
@@ -85,17 +90,28 @@ export function NoteEditor({
       return inFlightSaveRef.current;
     }
     pendingSaveRef.current = null;
-    const nextPromise = inFlightSaveRef.current
+    // H-05 Fix: Propagate save failures to callers AND restore pending draft if no
+    // newer keystroke replaced it, while keeping the serial queue alive for retries.
+    savingRef.current = true;
+    const attemptPromise = inFlightSaveRef.current
       .catch(() => undefined)
       .then(() => Promise.resolve(onSaveMarkdownRef.current(pending.markdown, pending.noteId)))
+      .catch((err) => {
+        if (inFlightSaveRef.current === attemptPromise && pendingSaveRef.current === null) {
+          pendingSaveRef.current = pending;
+        }
+        throw err;
+      })
       .finally(() => {
+        if (inFlightSaveRef.current !== attemptPromise) return;
+        savingRef.current = false;
         if (hasDeferredRemoteRef.current && pendingSaveRef.current === null) {
           hasDeferredRemoteRef.current = false;
           setRemoteSyncTick((t) => t + 1);
         }
       });
-    inFlightSaveRef.current = nextPromise;
-    return nextPromise;
+    inFlightSaveRef.current = attemptPromise;
+    return attemptPromise;
   }, []);
 
   const [slashMenu, setSlashMenu] = useState<{
@@ -143,11 +159,12 @@ export function NoteEditor({
         transformPastedText: true,
         transformCopiedText: true,
       }),
-      MarkdownImageExtension,
+      AttachmentImage,
       WikiLinkExtension.configure({
         onClickLink: onClickWikiLink,
       }),
     ],
+    editable: !readOnly,
     content: preprocessWikiLinksForEditor(note.content),
     editorProps: {
       attributes: {
@@ -165,7 +182,7 @@ export function NoteEditor({
             if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
             saveTimerRef.current = window.setTimeout(() => {
               saveTimerRef.current = null;
-              void flushPendingSave();
+              void flushPendingSave().catch(() => undefined);
             }, 20);
           } else if (hasDeferredRemoteRef.current) {
             hasDeferredRemoteRef.current = false;
@@ -175,7 +192,7 @@ export function NoteEditor({
         },
         blur: () => {
           if (pendingSaveRef.current) {
-            void flushPendingSave();
+            void flushPendingSave().catch(() => undefined);
           }
           return false;
         },
@@ -225,8 +242,8 @@ export function NoteEditor({
       });
     },
     onUpdate: ({ editor: ed }) => {
-      // Issue 09 Fix: Programmatic document hydration must never trigger auto-save.
-      if (isHydratingRef.current) return;
+      // Issue 09 & M-09 Fix: Programmatic hydration or read-only mode must never trigger auto-save.
+      if (isHydratingRef.current || readOnlyRef.current) return;
 
       const { selection } = ed.state;
       const { $from } = selection;
@@ -288,16 +305,29 @@ export function NoteEditor({
       const delay = isComposingRef.current ? 220 : 80;
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
-        void flushPendingSave();
+        void flushPendingSave().catch(() => undefined);
       }, delay);
     },
   });
 
+  useEffect(() => {
+    if (!editor) return;
+    if (editor.isEditable === readOnly) {
+      editor.setEditable(!readOnly);
+    }
+  }, [editor, readOnly]);
+
   // Register flush callback with parent (App) and window beforeunload
   useEffect(() => {
-    onRegisterFlush?.(flushPendingSave);
+    onRegisterFlush?.(async () => {
+      let attempt;
+      do {
+        attempt = flushPendingSave();
+        await attempt;
+      } while (pendingSaveRef.current || attempt !== inFlightSaveRef.current);
+    });
     const handleBeforeUnload = () => {
-      void flushPendingSave();
+      void flushPendingSave().catch(() => undefined);
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
@@ -316,7 +346,7 @@ export function NoteEditor({
     if (lastLoadedNoteIdRef.current !== note.id) {
       // Flush any unsaved snapshot belonging to the previous note before switching
       if (pendingSaveRef.current && pendingSaveRef.current.noteId !== note.id) {
-        void flushPendingSave();
+        void flushPendingSave().catch(() => undefined);
       }
       lastLoadedNoteIdRef.current = note.id;
       activeNoteIdRef.current = note.id;
@@ -336,7 +366,7 @@ export function NoteEditor({
       currentMd.trim() !== note.content.trim() &&
       lastLocalMarkdownRef.current.trim() !== note.content.trim()
     ) {
-      if (isComposingRef.current || pendingSaveRef.current !== null) {
+      if (isComposingRef.current || savingRef.current || pendingSaveRef.current !== null) {
         // Defer applying remote update until IME composition / pending local save finishes
         hasDeferredRemoteRef.current = true;
         return;
@@ -367,7 +397,7 @@ export function NoteEditor({
   // Issue 08 Fix: Flush pending save on unmount (e.g., switching to Graph/Table/Kanban/Calendar)
   useEffect(() => {
     return () => {
-      void flushPendingSave();
+      void flushPendingSave().catch(() => undefined);
     };
   }, [flushPendingSave]);
 
@@ -668,33 +698,53 @@ export function NoteEditor({
 
   const handleAttachFiles = useCallback(
     async (files: FileList | File[]) => {
-      if (!editor) return;
+      const vaultId = useNoteStore.getState().vaultId;
+      if (!editor || !vaultId || readOnlyRef.current) return;
       for (const file of Array.from(files)) {
-        const buffer = await file.arrayBuffer();
-        const saved = await vaultAdapter.saveAttachment(
-          note.filePath,
-          file.name,
-          new Uint8Array(buffer),
-          useNoteStore.getState().vaultId
-        );
-        const isImg = saved.mimeType.startsWith('image/');
-        const snippet = isImg
-          ? `![${file.name}](${saved.markdownLink})`
-          : `[📎 ${file.name}](${saved.markdownLink})`;
-        editor.chain().focus().insertContent(`${snippet}\n`).run();
-        setAttachNotice(
-          saved.ocrStatus === 'pending'
-            ? `${file.name} 첨부됨 · 백그라운드 OCR 색인 중`
-            : `${file.name} 첨부됨 (${saved.relPath})`
-        );
+        try {
+          const saved = await vaultAdapter.saveAttachment(
+            note.filePath, file.name, new Uint8Array(await file.arrayBuffer()), vaultId
+          );
+          const state = useNoteStore.getState();
+          if (state.activeNoteId !== note.id || state.vaultId !== vaultId ||
+              state.notes.find(n => n.id === note.id)?.filePath !== note.filePath ||
+              readOnlyRef.current || editor.isDestroyed) return;
+          const alt = file.name.replace(/[\[\]\r\n]/g, '-');
+          const content = saved.mimeType.startsWith('image/')
+            ? { type: 'image', attrs: { src: saved.markdownLink, alt } }
+            : { type: 'text', text: '📎 ' + alt, marks: [{ type: 'link', attrs: { href: saved.markdownLink } }] };
+          editor.chain().focus().insertContent([content, { type: 'hardBreak' }]).run();
+          setAttachNotice(
+            saved.ocrStatus === 'pending'
+              ? `${file.name} 첨부됨 · 백그라운드 OCR 색인 중`
+              : `${file.name} 첨부됨 (${saved.relPath})`
+          );
+        } catch (error) {
+          setAttachNotice(error instanceof Error ? error.message : '첨부파일 저장 실패');
+        }
       }
     },
-    [editor, note.filePath]
+    [editor, note.id, note.filePath]
   );
 
   return (
     <div
       className="relative flex flex-1 flex-col"
+      onClickCapture={async (e) => {
+        const link = (e.target as Element).closest('a')?.getAttribute('href');
+        if (!link || !/^(?:\.\/)?assets\//.test(link)) return;
+        e.preventDefault();
+        try {
+          const data = await readEditorAsset(link);
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([data.slice()]));
+          a.download = decodeURI(link.split('/').pop()!);
+          a.click();
+          window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        } catch {
+          setAttachNotice('첨부파일을 불러올 수 없습니다.');
+        }
+      }}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) e.preventDefault();
       }}
@@ -763,6 +813,7 @@ export function NoteEditor({
         </button>
         <button
           type="button"
+          disabled={readOnly}
           onClick={() => fileInputRef.current?.click()}
           className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           title="이미지 또는 PDF 첨부 (드래그 앤 드롭 가능)"
@@ -780,7 +831,7 @@ export function NoteEditor({
       <EditorContent editor={editor} />
 
       {/* Clean Canvas Selection Floating Toolbar */}
-      {selectionBar.visible && editor && (
+      {!readOnly && selectionBar.visible && editor && (
         <div
           style={{
             top: selectionBar.top,

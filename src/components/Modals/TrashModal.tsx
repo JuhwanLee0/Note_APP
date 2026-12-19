@@ -1,8 +1,10 @@
+import { useModalFocus } from './useModalFocus';
 import { useMemo, useState } from 'react';
 import { RotateCcw, Search, Trash2, X } from 'lucide-react';
 import {
   useTrashAndHistoryStore,
   type TrashedNote,
+  pruneExpiredTrash,
 } from '../../features/history/trashAndHistoryStore';
 
 interface TrashModalProps {
@@ -13,18 +15,25 @@ interface TrashModalProps {
 }
 
 export function TrashModal({ open, vaultId, onClose, onRestore }: TrashModalProps) {
-  const { trash, removeFromTrash, emptyTrash } = useTrashAndHistoryStore();
+  if (!open) return null;
+  return <TrashContents key={vaultId} vaultId={vaultId} onClose={onClose} onRestore={onRestore} />;
+}
+
+function TrashContents({ vaultId, onClose, onRestore }: Omit<TrashModalProps, 'open'>) {
+  const trash = useTrashAndHistoryStore(state => state.trash);
+  const removeFromTrash = useTrashAndHistoryStore(state => state.removeFromTrash);
+  const emptyTrash = useTrashAndHistoryStore(state => state.emptyTrash);
   const [query, setQuery] = useState('');
   const [restoringId, setRestoringId] = useState<string | null>(null);
 
+  const { titleId, dialogProps } = useModalFocus(true, onClose);
+  const [error, setError] = useState<string | null>(null);
   const items = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return trash
+    return pruneExpiredTrash(trash)
       .filter((item) => item.vaultId === vaultId)
       .filter((item) => !q || item.title.toLowerCase().includes(q));
   }, [query, trash, vaultId]);
-
-  if (!open) return null;
 
   return (
     <div
@@ -33,6 +42,7 @@ export function TrashModal({ open, vaultId, onClose, onRestore }: TrashModalProp
       onMouseDown={onClose}
     >
       <div
+        {...dialogProps}
         style={{ boxShadow: 'var(--shadow-modal)' }}
         className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
         onMouseDown={(e) => e.stopPropagation()}
@@ -40,12 +50,13 @@ export function TrashModal({ open, vaultId, onClose, onRestore }: TrashModalProp
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Trash2 className="h-4 w-4 text-[var(--text-secondary)]" />
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              휴지통 (30일간 안전 보관)
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--text-primary)]">
+              휴지통 (최대 30일 · Vault별 최근 100개)
             </h2>
           </div>
           <button
             type="button"
+            aria-label="닫기"
             onClick={onClose}
             className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
@@ -57,6 +68,7 @@ export function TrashModal({ open, vaultId, onClose, onRestore }: TrashModalProp
           <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
             <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
+              aria-label="삭제된 노트 검색"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="삭제된 노트 검색..."
@@ -66,6 +78,7 @@ export function TrashModal({ open, vaultId, onClose, onRestore }: TrashModalProp
         </div>
 
         <div className="max-h-80 overflow-y-auto p-3">
+          {error && <p role="alert" className="p-2 text-xs text-[var(--danger-fg)]">{error}</p>}
           {items.length === 0 ? (
             <p className="py-10 text-center text-xs text-[var(--text-muted)]">
               휴지통이 비어 있습니다.
@@ -89,12 +102,15 @@ export function TrashModal({ open, vaultId, onClose, onRestore }: TrashModalProp
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={restoringId === item.id}
+                      disabled={restoringId !== null}
                       onClick={async () => {
+                        setError(null);
                         setRestoringId(item.id);
                         try {
                           await onRestore(item);
                           removeFromTrash(item.id);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '복원하지 못했습니다.');
                         } finally {
                           setRestoringId(null);
                         }

@@ -14,7 +14,7 @@ use vault::watcher::VaultWatcher;
 use vault::{
     BacklinkItem, CreateNotePayload, NoteDocument, NoteMeta, NoteMetadataRecord, RenameNoteResult,
     SaveNotePayload, SaveNoteResult, SaveYjsStatePayload, SearchResult, SyncPathsResult,
-    UpdateNoteMetadataPayload, VaultInfo, VaultState, YjsPersistedState,
+    UpdateNoteMetadataPayload, UpsertSyncedNotePayload, VaultInfo, VaultState, YjsPersistedState,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +102,11 @@ fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMeta>, String> {
 }
 
 #[tauri::command]
+fn list_note_documents(state: State<'_, AppState>) -> Result<Vec<NoteDocument>, String> {
+    with_vault(&state, |vault| vault.list_note_documents())
+}
+
+#[tauri::command]
 fn read_note(file_path: String, state: State<'_, AppState>) -> Result<NoteDocument, String> {
     with_vault(&state, |vault| vault.read_note(&file_path))
 }
@@ -127,10 +132,11 @@ fn search_notes(
     query: String,
     limit: Option<usize>,
     offset: Option<usize>,
+    after: Option<SearchResult>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SearchResult>, String> {
     with_vault(&state, |vault| {
-        vault.search_notes_paginated(&query, limit.unwrap_or(30), offset.unwrap_or(0))
+        vault.search_page(&query, limit.unwrap_or(30), offset.unwrap_or(0), after.as_ref())
     })
 }
 
@@ -172,6 +178,23 @@ fn save_attachment(
 }
 
 #[tauri::command]
+fn read_attachment_bytes(
+    vault_id: String,
+    rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    with_vault(&state, |vault| vault.read_attachment_bytes(&vault_id, &rel_path))
+}
+
+#[tauri::command]
+fn restore_attachment(
+    payload: SaveAttachmentPayload,
+    state: State<'_, AppState>,
+) -> Result<AttachmentRecord, String> {
+    with_vault(&state, |vault| vault.store_attachment(payload, true))
+}
+
+#[tauri::command]
 fn list_attachments(
     folder_path: Option<String>,
     state: State<'_, AppState>,
@@ -189,6 +212,41 @@ fn rename_note(
     with_vault(&state, |vault| {
         vault.rename_note_for_vault(vault_id.as_deref(), &old_file_path, &new_title)
     })
+}
+
+#[tauri::command]
+fn delete_note(
+    vault_id: Option<String>,
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    with_vault(&state, |vault| {
+        vault.delete_note(vault_id.as_deref(), &file_path)
+    })
+}
+
+#[tauri::command]
+fn move_note(
+    vault_id: Option<String>,
+    old_file_path: String,
+    target_folder_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<NoteDocument, String> {
+    with_vault(&state, |vault| {
+        vault.move_note(
+            vault_id.as_deref(),
+            &old_file_path,
+            target_folder_path.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+fn upsert_synced_note(
+    payload: UpsertSyncedNotePayload,
+    state: State<'_, AppState>,
+) -> Result<NoteDocument, String> {
+    with_vault(&state, |vault| vault.upsert_synced_note(payload))
 }
 
 #[tauri::command]
@@ -244,15 +302,21 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_vault,
             list_notes,
+            list_note_documents,
             read_note,
             create_note,
             save_note,
+            delete_note,
+            move_note,
+            upsert_synced_note,
             search_notes,
             get_backlinks,
             list_note_metadata,
             list_folders,
             update_note_metadata,
             save_attachment,
+            read_attachment_bytes,
+            restore_attachment,
             list_attachments,
             rename_note,
             load_yjs_state,

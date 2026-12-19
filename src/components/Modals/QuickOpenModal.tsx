@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useModalFocus } from './useModalFocus';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { FilePlus2, FileText, Search, X } from 'lucide-react';
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import type { NoteDocument, SearchResult } from '../../types';
@@ -25,22 +26,46 @@ export function QuickOpenModal({
   const [results, setResults] = useState<SearchResult[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const { titleId, dialogProps } = useModalFocus(open, onClose);
   const requestIdRef = useRef(0);
+  const busy = useRef(false);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    if (open) {
-      setQuery('');
-      setHasMore(false);
-      setSelectedIndex(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
-    }
+    if (!open) setQuery('');
   }, [open]);
+
+  const search = useCallback(async (after?: SearchResult) => {
+    if (busy.current || !query.trim()) return;
+    const reqId = requestIdRef.current;
+    busy.current = true;
+    setLoading(true);
+    setFailed(false);
+    try {
+      const found = await vaultAdapter.searchNotes(query, notes, {
+        limit: PAGE_SIZE + 1, after,
+      });
+      if (requestIdRef.current !== reqId) return;
+      setHasMore(found.length > PAGE_SIZE);
+      const page = found.slice(0, PAGE_SIZE);
+      setResults((prev) => after ? [...prev, ...page] : page);
+    } catch {
+      if (requestIdRef.current === reqId) setFailed(true);
+    } finally {
+      if (requestIdRef.current === reqId) {
+        busy.current = false;
+        setLoading(false);
+      }
+    }
+  }, [query, notes]);
 
   useEffect(() => {
     if (!open) return;
-    const reqId = ++requestIdRef.current;
-
+    setHasMore(false);
+    setSelectedIndex(0);
+    setFailed(false);
+    setLoading(Boolean(query.trim()));
     if (!query.trim()) {
       setResults(
         notes.slice(0, 8).map((n) => ({
@@ -51,39 +76,16 @@ export function QuickOpenModal({
           rank: 1,
         }))
       );
-      setHasMore(false);
-      setSelectedIndex(0);
       return;
     }
-
-    const timer = window.setTimeout(() => {
-      void vaultAdapter
-        .searchNotes(query, notes, { limit: PAGE_SIZE + 1, offset: 0 })
-        .then((found) => {
-          if (requestIdRef.current !== reqId) return;
-          setHasMore(found.length > PAGE_SIZE);
-          setResults(found.slice(0, PAGE_SIZE));
-          setSelectedIndex(0);
-        });
-    }, DEBOUNCE_MS);
-
+    setResults([]);
+    const timer = window.setTimeout(() => void search(), DEBOUNCE_MS);
     return () => {
+      ++requestIdRef.current;
+      busy.current = false;
       window.clearTimeout(timer);
     };
-  }, [open, query, notes]);
-
-  const loadMore = async () => {
-    if (!query.trim() || !hasMore) return;
-    const reqId = requestIdRef.current;
-    const nextOffset = results.length;
-    const found = await vaultAdapter.searchNotes(query, notes, {
-      limit: PAGE_SIZE + 1,
-      offset: nextOffset,
-    });
-    if (requestIdRef.current !== reqId) return;
-    setHasMore(found.length > PAGE_SIZE);
-    setResults((prev) => [...prev, ...found.slice(0, PAGE_SIZE)]);
-  };
+  }, [open, query, notes, search]);
 
   if (!open) return null;
 
@@ -94,20 +96,21 @@ export function QuickOpenModal({
       onMouseDown={onClose}
     >
       <div
+        {...dialogProps}
         style={{ boxShadow: 'var(--shadow-modal)' }}
         className="w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
         onMouseDown={(e) => e.stopPropagation()}
       >
+        <h2 id={titleId} className="sr-only">노트 빠른 검색</h2>
         <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-4 py-3">
           <Search className="h-4 w-4 text-[var(--text-muted)]" />
           <input
-            ref={inputRef}
+            aria-label="노트 제목이나 본문 검색"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return;
-              if (e.key === 'Escape') onClose();
-              else if (e.key === 'ArrowDown') {
+              if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setSelectedIndex((i) => Math.min(i + 1, Math.max(0, results.length - 1)));
               } else if (e.key === 'ArrowUp') {
@@ -119,7 +122,7 @@ export function QuickOpenModal({
                 if (picked) {
                   onSelectNote(picked.noteId);
                   onClose();
-                } else if (query.trim()) {
+                } else if (query.trim() && !loading && !failed) {
                   onCreateNote(query.trim());
                   onClose();
                 }
@@ -130,6 +133,7 @@ export function QuickOpenModal({
           />
           <button
             type="button"
+            aria-label="닫기"
             onClick={onClose}
             className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
@@ -172,13 +176,15 @@ export function QuickOpenModal({
             </button>
           ))}
 
-          {hasMore && (
+          {failed && <p role="alert" className="p-2 text-xs text-[var(--danger-fg)]">검색에 실패했습니다.</p>}
+          {(hasMore || failed) && (
             <button
               type="button"
-              onClick={() => void loadMore()}
+              disabled={loading}
+              onClick={() => void search(results[results.length - 1])}
               className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] py-1.5 text-center text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
-              더 보기
+              {loading ? '검색 중…' : failed ? '다시 시도' : '더 보기'}
             </button>
           )}
 

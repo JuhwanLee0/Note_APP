@@ -27,3 +27,6 @@ src-tauri/gen/
 sync-server/.dev.vars
 sync-server/.wrangler/
 
+
+sync-server/.release-*.toml
+sync-server/.dev.vars.*

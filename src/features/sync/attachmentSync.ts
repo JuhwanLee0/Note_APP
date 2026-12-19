@@ -1,6 +1,7 @@
+import { deriveFolderPath } from '../database/frontmatterProps';
 import type { AttachmentRecord, FolderSyncConfig, NoteDocument } from '../../types';
 
-const ASSET_REF_REGEX = /(?:!\[[^\]]*\]|\[[^\]]*\])\((?:\.\/)?(assets\/[^)\s]+)\)|!\[\[(?:\.\/)?(assets\/[^\]|\n]+)(?:\|[^\]]*)?\]\]/g;
+const ASSET_REF_REGEX = /(?:!\[[^\]]*\]|\[[^\]]*\])\((?:\.\/)?(assets\/[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)|!\[\[(?:\.\/)?(assets\/[^\]|\n]+)(?:\|[^\]]*)?\]\]/g;
 
 /**
  * Extracts folder-relative attachment paths (e.g. `assets/poster-1234abcd.png`)
@@ -13,7 +14,12 @@ export function extractReferencedAssets(markdown: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = ASSET_REF_REGEX.exec(markdown)) !== null) {
     const rel = (match[1] ?? match[2] ?? '').trim();
-    if (rel) found.add(rel);
+    if (rel) {
+      try {
+        const decoded = decodeURI(rel);
+        if (/^assets\/[^/\\]+$/.test(decoded)) found.add(decoded);
+      } catch { /* Ignore malformed URI escapes. */ }
+    }
   }
   return Array.from(found);
 }
@@ -34,20 +40,21 @@ export function planAttachmentSync(
   }
 
   const referencedPaths = new Set<string>();
-  const prefix = folderConfig.folderPath ? `${folderConfig.folderPath}/` : '';
 
   for (const note of notesInFolder) {
+    const folder = deriveFolderPath(note.filePath);
+    if (folder !== folderConfig.folderPath &&
+        (!folderConfig.folderPath || !folder.startsWith(folderConfig.folderPath + '/'))) continue;
     for (const assetLink of extractReferencedAssets(note.content)) {
-      const fullRel = prefix ? `${prefix}${assetLink}` : assetLink;
+      const fullRel = folder ? `${folder}/${assetLink}` : assetLink;
       referencedPaths.add(fullRel);
-      referencedPaths.add(assetLink);
     }
   }
 
   const seenSha = new Set<string>();
   const planned: AttachmentRecord[] = [];
   for (const asset of localAssets) {
-    if (!referencedPaths.has(asset.relPath) && !referencedPaths.has(asset.markdownLink)) {
+    if (!referencedPaths.has(asset.relPath)) {
       continue;
     }
     if (seenSha.has(asset.sha256)) continue;

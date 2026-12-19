@@ -21,7 +21,17 @@ export interface WsTicketPayload {
   exp: number;
 }
 
+export interface EmailChallengePayload {
+  purpose: "email-challenge";
+  email: string;
+  codeHash: string;
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
 const DEFAULT_WS_TICKET_TTL_SECONDS = 30;
+const DEFAULT_EMAIL_CHALLENGE_TTL_SECONDS = 300;
 const usedTicketJtis = new Map<string, number>();
 
 export function resetUsedTicketsForTest(): void {
@@ -108,7 +118,7 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export async function signToken(payload: AuthPayload, secret: string): Promise<string> {
-  const payloadPart = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+  const payloadPart = base64UrlEncode(encoder.encode(JSON.stringify({ ...payload, purpose: "session-v2" })));
   const signature = await hmacSha256(payloadPart, secret);
   return `${payloadPart}.${base64UrlEncode(signature)}`;
 }
@@ -139,8 +149,8 @@ export async function verifyToken(
     if (typeof parsed !== "object" || parsed === null) return null;
     const candidate = parsed as Partial<AuthPayload>;
     if (typeof candidate.sub !== "string" || candidate.sub.length === 0) return null;
-    // Reject short-lived ws-tickets when verifying regular API Bearer tokens
-    if (candidate.purpose === "ws-ticket") return null;
+    // Sessions minted before ownership verification must be renewed.
+    if (candidate.purpose !== "session-v2") return null;
     if (candidate.exp !== undefined) {
       if (typeof candidate.exp !== "number" || !Number.isFinite(candidate.exp)) return null;
       if (candidate.exp <= nowSeconds) return null;
@@ -245,4 +255,119 @@ export function extractBearerToken(header: string | null): string | null {
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
   return match ? match[1].trim() : null;
+}
+
+async function computeChallengeCodeHash(
+  email: string,
+  code: string,
+  jti: string,
+  secret: string,
+): Promise<string> {
+  const sig = await hmacSha256(`otp:${jti}:${email.toLowerCase()}:${code.trim()}`, secret);
+  return base64UrlEncode(sig);
+}
+
+export function generateSixDigitCode(): string {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  const num = buf[0] % 1_000_000;
+  return String(num).padStart(6, "0");
+}
+
+export async function signEmailChallenge(
+  params: {
+    email: string;
+    code: string;
+    ttlSeconds?: number;
+    nowSeconds?: number;
+    jti?: string;
+  },
+  secret: string,
+): Promise<{ challengeToken: string; expiresAt: number }> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const iat = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const ttl = Math.max(
+    30,
+    Math.min(900, params.ttlSeconds ?? DEFAULT_EMAIL_CHALLENGE_TTL_SECONDS),
+  );
+  const jti = params.jti ?? crypto.randomUUID();
+  const codeHash = await computeChallengeCodeHash(normalizedEmail, params.code, jti, secret);
+  const payload: EmailChallengePayload = {
+    purpose: "email-challenge",
+    email: normalizedEmail,
+    codeHash,
+    jti,
+    iat,
+    exp: iat + ttl,
+  };
+  const payloadPart = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+  const signature = await hmacSha256(payloadPart, secret);
+  return {
+    challengeToken: `${payloadPart}.${base64UrlEncode(signature)}`,
+    expiresAt: payload.exp * 1000,
+  };
+}
+
+export async function verifyEmailChallenge(
+  params: {
+    challengeToken: string;
+    email: string;
+    code: string;
+    nowSeconds?: number;
+  },
+  secret: string,
+): Promise<boolean> {
+  if (!secret) return false;
+  const nowSeconds = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const parts = params.challengeToken.split(".");
+  if (parts.length !== 2) return false;
+  const [payloadPart, signaturePart] = parts;
+  if (!payloadPart || !signaturePart) return false;
+
+  const providedSignature = base64UrlDecode(signaturePart);
+  if (!providedSignature) return false;
+  const expectedSignature = await hmacSha256(payloadPart, secret);
+  if (!timingSafeEqual(providedSignature, expectedSignature)) return false;
+
+  const payloadBytes = base64UrlDecode(payloadPart);
+  if (!payloadBytes) return false;
+
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(payloadBytes));
+    if (typeof parsed !== "object" || parsed === null) return false;
+    const p = parsed as Partial<EmailChallengePayload>;
+    const normalizedEmail = params.email.trim().toLowerCase();
+    if (
+      p.purpose !== "email-challenge" ||
+      p.email !== normalizedEmail ||
+      typeof p.codeHash !== "string" ||
+      typeof p.jti !== "string" ||
+      !p.jti ||
+      typeof p.exp !== "number" ||
+      !Number.isFinite(p.exp) ||
+      p.exp <= nowSeconds
+    ) {
+      return false;
+    }
+
+    const expectedCodeHash = await computeChallengeCodeHash(
+      normalizedEmail,
+      params.code,
+      p.jti,
+      secret,
+    );
+    const providedCodeBytes = encoder.encode(p.codeHash);
+    const expectedCodeBytes = encoder.encode(expectedCodeHash);
+    if (!timingSafeEqual(providedCodeBytes, expectedCodeBytes)) {
+      return false;
+    }
+
+    // Consume single-use challenge JTI only AFTER code matches so a typo can be retried before expiry
+    if (!consumeTicketJti(`otp:${p.jti}`, p.exp, nowSeconds)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::vault::frontmatter::{normalize_nfc, Frontmatter};
-use crate::vault::{BacklinkItem, NoteMeta, NoteMetadataRecord, SearchResult, YjsPersistedState};
+use crate::vault::{
+    BacklinkItem, NoteDocument, NoteMeta, NoteMetadataRecord, SearchResult, YjsPersistedState,
+};
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 const SCHEMA_VERSION: i64 = 2;
@@ -147,8 +149,39 @@ pub fn upsert_note_with_frontmatter(
     fm: &Frontmatter,
 ) -> Result<(), rusqlite::Error> {
     let tx = conn.transaction()?;
+    let prev_identity: Option<(String, String)> = tx
+        .query_row(
+            "SELECT title, file_path FROM notes WHERE id = ?1",
+            params![meta.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let replaced_identity: Option<(String, String)> = tx
+        .query_row(
+            "SELECT title, file_path FROM notes WHERE file_path = ?1 AND id != ?2",
+            params![meta.file_path, meta.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
     upsert_note_in_tx(&tx, meta, body, fm)?;
-    resolve_all_links(&tx)?;
+
+    let new_title_norm = normalize_nfc(&meta.title);
+    let identity_changed = prev_identity
+        .as_ref()
+        .map(|(old_t, old_p)| normalize_nfc(old_t) != new_title_norm || old_p != &meta.file_path)
+        .unwrap_or(true)
+        || replaced_identity.is_some();
+
+    resolve_links_incremental(
+        &tx,
+        &meta.id,
+        &new_title_norm,
+        &meta.file_path,
+        identity_changed,
+        prev_identity.as_ref(),
+        replaced_identity.as_ref(),
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -253,6 +286,12 @@ fn upsert_note_in_tx(
             meta.content_hash,
             meta.updated_at
         ],
+    )?;
+
+    tx.execute(
+        "INSERT INTO note_bodies (note_id, body) VALUES (?1, ?2)
+         ON CONFLICT(note_id) DO UPDATE SET body = excluded.body",
+        params![meta.id, body],
     )?;
 
     // Re-attach any attachments migrated from a conflicting old_id at the same file_path.
@@ -487,6 +526,176 @@ pub fn list_notes(conn: &Connection) -> Result<Vec<NoteMeta>, rusqlite::Error> {
     Ok(rows)
 }
 
+/// M-10 Fix: Returns all indexed `NoteDocument`s (metadata + body) in a single SQLite query
+/// so startup does not perform N redundant IPC calls and N redundant disk reads.
+pub fn list_note_documents(conn: &Connection) -> Result<Vec<NoteDocument>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT n.id, n.file_path, n.title, n.content_hash, n.updated_at, f.body
+         FROM notes n
+         JOIN note_bodies f ON f.note_id = n.id
+         ORDER BY n.file_path ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(NoteDocument {
+                meta: NoteMeta {
+                    id: row.get(0)?,
+                    file_path: row.get(1)?,
+                    title: row.get(2)?,
+                    content_hash: row.get(3)?,
+                    updated_at: row.get(4)?,
+                },
+                content: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn find_note_path_by_id(
+    conn: &Connection,
+    note_id: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT file_path FROM notes WHERE id = ?1",
+        params![note_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+}
+
+/// M-11 Fix: Incremental link resolution for single-note saves.
+/// - Always resolves outgoing links belonging to `source_id`.
+/// - Only inspects/updates incoming links from other notes if `source_id` was newly created
+///   or its `title` / `file_path` changed.
+fn resolve_links_incremental(
+    conn: &Connection,
+    source_id: &str,
+    new_title_norm: &str,
+    new_file_path: &str,
+    identity_changed: bool,
+    prev_identity: Option<&(String, String)>,
+    replaced_identity: Option<&(String, String)>,
+) -> Result<(), rusqlite::Error> {
+    let mut outgoing_stmt = conn.prepare(
+        "SELECT position, target_text FROM note_links WHERE source_note_id = ?1",
+    )?;
+    let outgoing: Vec<(i64, String)> = outgoing_stmt
+        .query_map(params![source_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(outgoing_stmt);
+
+    if outgoing.is_empty() && !identity_changed {
+        return Ok(());
+    }
+
+    let mut notes_stmt = conn.prepare("SELECT id, title, file_path FROM notes")?;
+    let notes: Vec<(String, String, String)> = notes_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(notes_stmt);
+
+    let mut title_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut path_map: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, title, file_path) in &notes {
+        title_map
+            .entry(normalize_nfc(title).to_lowercase())
+            .or_default()
+            .push(id.clone());
+        path_map
+            .entry(normalize_link_target(file_path))
+            .or_default()
+            .push(id.clone());
+    }
+
+    let resolve_target = |target_text: &str| -> Option<String> {
+        let normalized = normalize_nfc(target_text.trim());
+        let has_path = normalized.contains('/') || normalized.contains('\\');
+        if has_path {
+            single(&path_map, &normalize_link_target(&normalized))
+        } else {
+            single(&title_map, &normalized.to_lowercase())
+        }
+    };
+
+    // 1. Resolve outgoing links of the saved note
+    for (position, target_text) in &outgoing {
+        let resolved = resolve_target(target_text);
+        conn.execute(
+            "UPDATE note_links SET target_note_id = ?1
+             WHERE source_note_id = ?2 AND position = ?3",
+            params![resolved, source_id, position],
+        )?;
+    }
+
+    if !identity_changed {
+        return Ok(());
+    }
+
+    // 2. Identity (title/path) changed or note is new: re-resolve ONLY candidate incoming links
+    let mut affected_title_keys = std::collections::HashSet::new();
+    let mut affected_path_keys = std::collections::HashSet::new();
+    affected_title_keys.insert(new_title_norm.to_lowercase());
+    affected_path_keys.insert(normalize_link_target(new_file_path));
+
+    if let Some((old_t, old_p)) = prev_identity {
+        affected_title_keys.insert(normalize_nfc(old_t).to_lowercase());
+        affected_path_keys.insert(normalize_link_target(old_p));
+    }
+    if let Some((rep_t, rep_p)) = replaced_identity {
+        affected_title_keys.insert(normalize_nfc(rep_t).to_lowercase());
+        affected_path_keys.insert(normalize_link_target(rep_p));
+    }
+
+    let mut links_stmt = conn.prepare(
+        "SELECT source_note_id, position, target_text, target_note_id
+         FROM note_links
+         WHERE source_note_id != ?1",
+    )?;
+    let other_links: Vec<(String, i64, String, Option<String>)> = links_stmt
+        .query_map(params![source_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(links_stmt);
+
+    for (other_source, position, target_text, current_target) in other_links {
+        let normalized = normalize_nfc(target_text.trim());
+        let has_path = normalized.contains('/') || normalized.contains('\\');
+        let is_affected = if has_path {
+            affected_path_keys.contains(&normalize_link_target(&normalized))
+        } else {
+            affected_title_keys.contains(&normalized.to_lowercase())
+        };
+        if !is_affected && current_target.as_deref() != Some(source_id) {
+            continue;
+        }
+        let next_resolved = resolve_target(&target_text);
+        if next_resolved != current_target {
+            conn.execute(
+                "UPDATE note_links SET target_note_id = ?1
+                 WHERE source_note_id = ?2 AND position = ?3",
+                params![next_resolved, other_source, position],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
 pub fn resolve_all_links(conn: &Connection) -> Result<(), rusqlite::Error> {
     let mut notes_stmt = conn.prepare("SELECT id, title, file_path FROM notes")?;
     let notes: Vec<(String, String, String)> = notes_stmt
@@ -575,7 +784,7 @@ pub fn existing_hash(
     file_path: &str,
 ) -> Result<Option<String>, rusqlite::Error> {
     conn.query_row(
-        "SELECT content_hash FROM notes WHERE file_path = ?1",
+        "SELECT content_hash FROM notes JOIN note_bodies ON note_id = notes.id WHERE file_path = ?1",
         params![file_path],
         |row| row.get::<_, String>(0),
     )
@@ -652,145 +861,81 @@ pub fn search_notes(
     search_notes_paginated(conn, raw_query, 50, 0)
 }
 
-/// Candidate-limited SQLite search without loading all notes or OCR text into memory.
+/// Retain offset pagination for callers without a cursor.
 pub fn search_notes_paginated(
     conn: &Connection,
     raw_query: &str,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<SearchResult>, rusqlite::Error> {
+    search_page(conn, raw_query, limit, offset, None)
+}
+
+/// Order by a stable title-match bucket, normalized title and unique ID.
+/// BM25 scores can change for every record when an unrelated note is added.
+pub fn search_page(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+    offset: usize,
+    after: Option<&SearchResult>,
+) -> Result<Vec<SearchResult>, rusqlite::Error> {
     let query = normalize_nfc(raw_query.trim());
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let needle = query.to_lowercase();
-    let candidate_cap = limit
-        .saturating_add(offset)
-        .saturating_mul(4)
-        .clamp(60, 500) as i64;
-
-    let mut rows: Vec<(String, String, String, String, String, Option<f64>)> = Vec::new();
-    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // 1. Primary path: FTS5 trigram index for 3+ char queries (fast indexed candidate fetch).
-    if let Some(fts_query) = build_trigram_fts_query(&query) {
-        let mut stmt = conn.prepare(
-            "SELECT n.id, n.title, n.file_path, f.body, f.ocr_text, bm25(notes_fts)
-             FROM notes_fts f
-             JOIN notes n ON n.id = f.note_id
-             WHERE notes_fts MATCH ?1
-             ORDER BY bm25(notes_fts) ASC
-             LIMIT ?2",
-        )?;
-        let iter = stmt.query_map(params![fts_query, candidate_cap], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                Some(row.get::<_, f64>(5)?),
-            ))
-        })?;
-        for item in iter {
-            let row = item?;
-            if seen_ids.insert(row.0.clone()) {
-                rows.push(row);
-            }
-        }
+    let fts = build_trigram_fts_query(&query);
+    let predicate = if fts.is_some() {
+        "notes_fts MATCH ?2"
     } else {
-        // 2. Short queries (< 3 chars): SQLite-side candidate filtering with LIMIT
-        // (avoids loading non-matching documents/OCR text into Rust memory).
-        let mut stmt = conn.prepare(
-            "SELECT n.id, n.title, n.file_path, f.body, f.ocr_text
-             FROM notes n
-             JOIN notes_fts f ON f.note_id = n.id
-             WHERE instr(lower(n.title), ?1) > 0
-                OR instr(lower(f.body), ?1) > 0
-                OR instr(lower(f.ocr_text), ?1) > 0
-             LIMIT ?2",
-        )?;
-        let iter = stmt.query_map(params![needle, candidate_cap], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                None,
-            ))
-        })?;
-        for item in iter {
-            let row = item?;
-            if seen_ids.insert(row.0.clone()) {
-                rows.push(row);
-            }
-        }
-    }
-
-    let mut results = Vec::with_capacity(rows.len());
-    for (note_id, title, file_path, body, ocr_text, fts_hit) in rows {
-        let norm_title = normalize_nfc(&title);
-        let norm_body = normalize_nfc(&body);
-        let norm_ocr = normalize_nfc(&ocr_text);
-        let title_lower = norm_title.to_lowercase();
-        let body_lower = norm_body.to_lowercase();
-        let ocr_lower = norm_ocr.to_lowercase();
-
-        let title_rank = if title_lower == needle {
-            Some(0.0)
-        } else if title_lower.starts_with(&needle) {
-            Some(1.0)
-        } else if title_lower.contains(&needle) {
-            Some(2.0)
-        } else {
-            None
-        };
-
-        let body_contains = body_lower.contains(&needle);
-        let ocr_contains = ocr_lower.contains(&needle);
-
-        let rank = if let Some(rank) = title_rank {
-            if title_lower == needle {
-                0.0
-            } else {
-                rank + fts_hit.map(|s| (s.abs().min(0.99)) * 0.001).unwrap_or(0.0)
-            }
-        } else if fts_hit.is_some() {
-            3.0
-        } else if body_contains || ocr_contains {
-            4.0
-        } else {
-            continue;
-        };
-
-        let snippet = build_snippet(
-            &norm_title,
-            &norm_body,
-            &norm_ocr,
-            &title_lower,
-            &body_lower,
-            &ocr_lower,
-            &needle,
-        );
-        results.push(SearchResult {
-            note_id,
-            title: norm_title,
-            file_path,
-            snippet,
-            rank,
-        });
-    }
-
-    results.sort_by(|a, b| {
-        a.rank
-            .partial_cmp(&b.rank)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.title.cmp(&b.title))
-            .then_with(|| a.note_id.cmp(&b.note_id))
-    });
-
-    Ok(results.into_iter().skip(offset).take(limit).collect())
+        "instr(lower(f.title), ?1) OR instr(lower(f.body), ?1) OR instr(lower(f.ocr_text), ?1)"
+    };
+    let sql = format!(
+        "WITH matches AS (
+           SELECT f.rowid AS hit, n.id, f.title, n.file_path,
+             CASE WHEN lower(f.title) = ?1 THEN 0
+                  WHEN instr(lower(f.title), ?1) = 1 THEN 1
+                  WHEN instr(lower(f.title), ?1) > 0 THEN 2
+                  WHEN ?2 IS NOT NULL THEN 3 ELSE 4 END AS bucket
+           FROM notes_fts f JOIN notes n ON n.id = f.note_id
+           WHERE {predicate}
+         ), page AS MATERIALIZED (
+           SELECT * FROM matches
+           WHERE (bucket, title, id) > (?3, ?4, ?5)
+           ORDER BY bucket, title, id LIMIT ?6 OFFSET ?7
+         )
+         SELECT p.id, p.title, p.file_path, f.body, f.ocr_text, p.bucket
+         FROM page p JOIN notes_fts f ON f.rowid = p.hit
+         ORDER BY p.bucket, p.title, p.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            needle, fts,
+            after.map_or(-1.0, |r| r.rank),
+            after.map_or("", |r| r.title.as_str()),
+            after.map_or("", |r| r.note_id.as_str()),
+            limit, if after.is_some() { 0 } else { offset },
+        ],
+        |row| {
+            let title: String = row.get(1)?;
+            let body: String = row.get(3)?;
+            let ocr: String = row.get(4)?;
+            let snippet = build_snippet(
+                &title, &body, &ocr,
+                &title.to_lowercase(), &body.to_lowercase(), &ocr.to_lowercase(), &needle,
+            );
+            Ok(SearchResult {
+                note_id: row.get(0)?,
+                title,
+                file_path: row.get(2)?,
+                snippet,
+                rank: row.get(5)?,
+            })
+        },
+    )?;
+    rows.collect()
 }
 
 fn build_trigram_fts_query(query: &str) -> Option<String> {
@@ -890,5 +1035,23 @@ mod tests {
     #[test]
     fn normalizes_korean_search_text() {
         assert_eq!(normalize_nfc("기도제목"), "기도제목");
+    }
+
+    #[test]
+    fn search_cursor_handles_ties_and_more_than_500_hits() {
+        let conn = init_index_db(":memory:").unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i < 513)
+             INSERT INTO notes SELECT printf('%04d', i), i || '.md', '공통제목', 'h', i FROM nums;
+             INSERT INTO notes_fts SELECT id, title, '', '' FROM notes;"
+        ).unwrap();
+        for query in ["공통", "공통제목"] {
+            let first = search_page(&conn, query, 500, 0, None).unwrap();
+            assert_eq!(first.len(), 500);
+            let next = search_page(&conn, query, 30, 0, first.last()).unwrap();
+            assert_eq!(next.len(), 13);
+            assert_eq!(next[0].note_id, "0501");
+            assert_eq!(next[12].note_id, "0513");
+        }
     }
 }

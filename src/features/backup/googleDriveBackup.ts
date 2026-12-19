@@ -1,3 +1,8 @@
+import { vaultAdapter } from '../../lib/vaultAdapter';
+import { useNoteStore } from '../../stores/noteStore';
+import { deriveFolderPath } from '../database/frontmatterProps';
+import { extractReferencedAssets } from '../sync/attachmentSync';
+import { useFolderSyncStore } from '../sync/folderSyncStore';
 import type { NoteDocument } from '../../types';
 
 const BACKUP_CONFIG_KEY = 'linknote_gdrive_backup_v1';
@@ -11,8 +16,14 @@ export interface GoogleDriveBackupConfig {
   lastBackupNoteCount: number;
 }
 
-export interface VaultBackupBundle {
-  version: 1;
+interface BackupAttachment {
+  relPath: string;
+  sizeBytes: number;
+  sha256: string;
+  base64: string;
+}
+
+interface BackupNotes {
   exportedAt: number;
   vaultPath: string;
   noteCount: number;
@@ -24,6 +35,11 @@ export interface VaultBackupBundle {
     updatedAt: number;
   }>;
 }
+
+export type VaultBackupBundle = BackupNotes & (
+  | { version: 1 }
+  | { version: 2; includeAttachments: boolean; attachments: BackupAttachment[]; notesSha256: string }
+);
 
 export function loadBackupConfig(): GoogleDriveBackupConfig {
   if (typeof localStorage === 'undefined') {
@@ -71,23 +87,72 @@ export function saveBackupConfig(config: GoogleDriveBackupConfig): void {
   }
 }
 
-export function buildVaultBackupBundle(
+function check(condition: unknown, message = '올바른 LinkNote 백업 파일이 아닙니다.'): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function safePath(value: unknown): value is string {
+  return typeof value === 'string' && !/[\\:\x00-\x1f]/.test(value) &&
+    value.split('/').every(part => !!part.trim() && part !== '.' && part !== '..');
+}
+
+function referencedFiles(notes: BackupNotes['notes']) {
+  const refs = new Map<string, string>();
+  for (const note of notes) {
+    const folder = deriveFolderPath(note.filePath);
+    for (const link of extractReferencedAssets(note.content)) {
+      const path = folder ? `${folder}/${link}` : link;
+      check(safePath(path) && link.split('/').length === 2, `첨부파일 경로 오류 · ${path}`);
+      refs.set(path, note.filePath);
+    }
+  }
+  return refs;
+}
+
+async function digest(bytes: Uint8Array): Promise<string> {
+  const sha = await crypto.subtle.digest('SHA-256', bytes as BufferSource);
+  return Array.from(new Uint8Array(sha), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function encode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 32768) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
+  return btoa(binary);
+}
+
+function hashNotes(notes: BackupNotes['notes']) {
+  return digest(new TextEncoder().encode(JSON.stringify(notes)));
+}
+
+export async function buildVaultBackupBundle(
   vaultPath: string,
-  notes: NoteDocument[]
-): VaultBackupBundle {
-  return {
-    version: 1,
+  notes: NoteDocument[],
+  includeAttachments: boolean,
+  vaultId: string
+): Promise<VaultBackupBundle> {
+  const snapshot = notes.map(({ id, title, filePath, content, updatedAt }) =>
+    ({ id, title, filePath, content, updatedAt }));
+  const attachments: BackupAttachment[] = [];
+  if (includeAttachments) {
+    for (const relPath of referencedFiles(snapshot).keys()) {
+      const bytes = await vaultAdapter.readAttachmentBytes(relPath, vaultId);
+      attachments.push({ relPath, sizeBytes: bytes.length, sha256: await digest(bytes), base64: encode(bytes) });
+    }
+  }
+  const bundle: VaultBackupBundle = {
+    version: 2,
     exportedAt: Date.now(),
     vaultPath,
-    noteCount: notes.length,
-    notes: notes.map((n) => ({
-      id: n.id,
-      title: n.title,
-      filePath: n.filePath,
-      content: n.content,
-      updatedAt: n.updatedAt,
-    })),
+    noteCount: snapshot.length,
+    notes: snapshot,
+    notesSha256: await hashNotes(snapshot),
+    includeAttachments,
+    attachments,
   };
+  validateBundle(bundle);
+  return bundle;
 }
 
 export function downloadBackupBundleFile(bundle: VaultBackupBundle): void {
@@ -104,16 +169,116 @@ export function downloadBackupBundleFile(bundle: VaultBackupBundle): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function parseBackupBundleJson(raw: string): VaultBackupBundle {
-  const parsed = JSON.parse(raw) as Partial<VaultBackupBundle>;
-  if (parsed.version !== 1 || !Array.isArray(parsed.notes)) {
-    throw new Error('올바른 LinkNote 백업 파일(.json)이 아닙니다.');
+function validTime(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
+}
+
+function validateBundle(data: unknown): asserts data is VaultBackupBundle {
+  check(data && typeof data === 'object');
+  const bundle = data as VaultBackupBundle;
+  check((bundle.version === 1 || bundle.version === 2) && validTime(bundle.exportedAt) &&
+    typeof bundle.vaultPath === 'string' && Array.isArray(bundle.notes) &&
+    bundle.noteCount === bundle.notes.length);
+  const ids = new Set<string>();
+  const paths = new Set<string>();
+  for (const [index, note] of bundle.notes.entries()) {
+    check(note && typeof note.id === 'string' && note.id.trim() && !ids.has(note.id) &&
+      typeof note.title === 'string' && note.title.trim() && !/[\r\n\0]/.test(note.title) &&
+      safePath(note.filePath) && /\.md$/i.test(note.filePath) && !paths.has(note.filePath) &&
+      typeof note.content === 'string' && validTime(note.updatedAt),
+      `${index + 1}번째 노트의 필드 또는 중복 경로를 확인해 주세요.`);
+    ids.add(note.id);
+    paths.add(note.filePath);
   }
-  return parsed as VaultBackupBundle;
+  if (bundle.version === 1) {
+    check(!('attachments' in bundle) && !('notesSha256' in bundle));
+    return;
+  }
+  check(typeof bundle.includeAttachments === 'boolean' && Array.isArray(bundle.attachments) &&
+    typeof bundle.notesSha256 === 'string' && /^[a-f0-9]{64}$/.test(bundle.notesSha256));
+  const remaining = bundle.includeAttachments ? referencedFiles(bundle.notes) : new Map();
+  for (const asset of bundle.attachments) {
+    check(asset && safePath(asset.relPath) && remaining.delete(asset.relPath) &&
+      Number.isSafeInteger(asset.sizeBytes) && asset.sizeBytes >= 0 &&
+      typeof asset.base64 === 'string' && asset.base64.length === Math.ceil(asset.sizeBytes / 3) * 4 &&
+      typeof asset.sha256 === 'string' && /^[a-f0-9]{64}$/.test(asset.sha256), '첨부파일 목록이 잘못되었습니다.');
+  }
+  check(!remaining.size, '백업에 첨부파일이 누락되었습니다.');
+}
+
+export function parseBackupBundleJson(raw: string): VaultBackupBundle {
+  const parsed: unknown = JSON.parse(raw);
+  validateBundle(parsed);
+  return parsed;
+}
+
+type RestoreState = Pick<ReturnType<typeof useNoteStore.getState>, 'vaultId' | 'notes' | 'createNote'>;
+
+export async function restoreVaultBackup(
+  bundle: VaultBackupBundle,
+  state: Pick<RestoreState, 'vaultId' | 'notes'>,
+  createNote: RestoreState['createNote'],
+  vaultId: string | null
+): Promise<number> {
+  check(vaultId && state.vaultId === vaultId, '복원 대상 Vault가 변경되었습니다.');
+  const guard = () => check(useNoteStore.getState().vaultId === vaultId, '복원 대상 Vault가 변경되었습니다.');
+  guard();
+  validateBundle(bundle);
+  const files: { relPath: string; owner: string; bytes: Uint8Array }[] = [];
+  if (bundle.version === 2) {
+    check(await hashNotes(bundle.notes) === bundle.notesSha256, '백업 노트 무결성 검증 실패');
+    if (bundle.includeAttachments) {
+      const refs = referencedFiles(bundle.notes);
+      const existing = new Map((await vaultAdapter.listAttachments()).map(a => [a.relPath, a]));
+      for (const asset of bundle.attachments) {
+        const { relPath, sha256, sizeBytes, base64 } = asset;
+        const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+        check(bytes.length === sizeBytes && await digest(bytes) === sha256,
+          `첨부파일 무결성 검증 실패 · ${relPath}`);
+        const local = existing.get(relPath);
+        check(!local || local.sha256 === sha256, `다른 첨부파일이 이미 있습니다 · ${relPath}`);
+        files.push({ relPath, owner: refs.get(relPath)!, bytes });
+      }
+    }
+  }
+
+  // Match each existing document at most once. Different contents are retained
+  // as new notes using the adapter's non-overwriting filename allocator.
+  const available = new Map<string, number>();
+  const key = (note: BackupNotes['notes'][number]) =>
+    JSON.stringify([deriveFolderPath(note.filePath), note.title, note.content]);
+  for (const doc of state.notes) available.set(key(doc), (available.get(key(doc)) ?? 0) + 1);
+  const plan = bundle.notes.filter(note => {
+    const folder = deriveFolderPath(note.filePath);
+    const cfg = useFolderSyncStore.getState().getFolderConfig(folder, vaultId);
+    check(cfg.syncMode === 'local_only' || cfg.role !== 'reader', `읽기 전용 폴더입니다 · ${folder || '루트'}`);
+    const count = available.get(key(note)) ?? 0;
+    if (count) available.set(key(note), count - 1);
+    return !count;
+  });
+
+  let completed = 0;
+  let fileCount = 0;
+  try {
+    for (const file of files) {
+      guard();
+      await vaultAdapter.restoreAttachment(file.owner, file.relPath, file.bytes, vaultId);
+      fileCount++;
+    }
+    for (const note of plan) {
+      guard();
+      await createNote(note.title, note.content, deriveFolderPath(note.filePath) || null);
+      completed++;
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`복원 중단 · 첨부 ${fileCount}/${files.length}건, 노트 ${completed}/${plan.length}건 처리됨. ${reason}`);
+  }
+  return completed;
 }
 
 /**
- * Uploads the encrypted/plain JSON Vault backup directly to the user's own
+ * Uploads the plaintext JSON Vault backup directly to the user's own
  * Google Drive using Drive REST API v3 (scope: https://www.googleapis.com/auth/drive.file).
  */
 export async function uploadBundleToGoogleDrive(

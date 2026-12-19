@@ -474,3 +474,29 @@ describe("YjsRoom Durable Object", () => {
     }
   });
 });
+
+it("withholds failed writes from broadcasts and subsequent handshakes", async () => {
+  const ctx = new FakeDurableObjectState();
+  const room = new YjsRoom(ctx.asState(), {});
+  const writer = newConnection(ctx, "alice", "editor");
+  const reader = newConnection(ctx, "bob", "reader");
+  const doc = new Y.Doc();
+  doc.getText("body").insert(0, "saved");
+  const saved = Y.encodeStateAsUpdate(doc);
+  await sendUpdate(room, writer, saved);
+  await sendUpdate(room, writer, saved);
+  expect(reader.sent).toHaveLength(1);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    vi.spyOn(ctx.storage, "put").mockRejectedValue(new Error("offline"));
+    doc.getText("body").insert(5, " failed");
+    await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+    expect(writer.closed?.code).toBe(1011);
+    expect(reader.sent).toHaveLength(1);
+    const read = new Y.Doc();
+    await pullFromServer(room, reader, read);
+    expect(read.getText("body").toString()).toBe("saved");
+  } finally {
+    errors.mockRestore();
+  }
+});

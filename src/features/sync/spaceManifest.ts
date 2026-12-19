@@ -10,6 +10,7 @@ import {
 } from './yjsBridge';
 
 export interface ManifestNoteRecord {
+  attachmentHashes?: Record<string, string>;
   id: string;
   filePath: string;
   folderPath: string;
@@ -35,6 +36,53 @@ export interface ManifestFolderPolicy {
   updatedAt: number;
 }
 
+function stringArraysEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function isSameManifestEntryPayload(a: ManifestNoteRecord, b: ManifestNoteRecord): boolean {
+  return (
+    a.id === b.id &&
+    a.filePath === b.filePath &&
+    a.folderPath === b.folderPath &&
+    a.title === b.title &&
+    a.content === b.content &&
+    Object.keys(a.attachmentHashes ?? {}).length === Object.keys(b.attachmentHashes ?? {}).length &&
+    Object.entries(a.attachmentHashes ?? {}).every(([key, hash]) => b.attachmentHashes?.[key] === hash) &&
+    a.status === b.status &&
+    (a.dueDate ?? null) === (b.dueDate ?? null) &&
+    (a.assignee ?? null) === (b.assignee ?? null) &&
+    (a.deletedAt ?? null) === (b.deletedAt ?? null) &&
+    stringArraysEqual(a.tags, b.tags)
+  );
+}
+
+function isSamePolicyPayload(a: ManifestFolderPolicy, b: ManifestFolderPolicy): boolean {
+  return (
+    a.folderPath === b.folderPath &&
+    a.syncMode === b.syncMode &&
+    (a.spaceId ?? null) === (b.spaceId ?? null)
+  );
+}
+
+function isSameTemplatePayload(a: NoteTemplate, b: NoteTemplate): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.description === b.description &&
+    a.category === b.category &&
+    a.content === b.content &&
+    (a.defaultFolder ?? null) === (b.defaultFolder ?? null) &&
+    (a.deletedAt ?? null) === (b.deletedAt ?? null) &&
+    stringArraysEqual(a.defaultTags, b.defaultTags)
+  );
+}
 const ensuredRemoteFolders = new Set<string>();
 const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 5000] as const;
 
@@ -117,7 +165,11 @@ export class SpaceManifestSession {
   private connectParams: {
     serverUrl: string;
     authToken: string;
-    onRemoteManifest: (entries: ManifestNoteRecord[], isInitial: boolean) => void;
+    onRemoteManifest: (
+      entries: ManifestNoteRecord[],
+      isInitial: boolean,
+      changedIds?: ReadonlySet<string>
+    ) => void;
     onRemotePolicies?: (policies: ManifestFolderPolicy[]) => void;
     onRemoteTemplates?: (templates: NoteTemplate[]) => void;
     onStatusChange?: (status: 'connecting' | 'synced' | 'offline') => void;
@@ -200,14 +252,20 @@ export class SpaceManifestSession {
         prev = null;
       }
     }
-    const normalized: ManifestFolderPolicy = {
+    const candidate: ManifestFolderPolicy = {
       folderPath: key,
       syncMode: policy.syncMode,
       spaceId: policy.spaceId,
+      updatedAt: policy.updatedAt,
+    };
+    // M-13 Fix: Compare semantic payload BEFORE bumping updatedAt so identical state never re-emits!
+    if (prev && isSamePolicyPayload(prev, candidate)) return;
+
+    const normalized: ManifestFolderPolicy = {
+      ...candidate,
       updatedAt: Math.max(policy.updatedAt, Date.now(), (prev?.updatedAt ?? 0) + 1),
     };
     const serialized = JSON.stringify(normalized);
-    if (prev && JSON.stringify(prev) === serialized) return;
 
     let captured: Uint8Array | null = null;
     const listener = (update: Uint8Array, origin: unknown) => {
@@ -251,13 +309,15 @@ export class SpaceManifestSession {
         prev = null;
       }
     }
+    // M-13 Fix: Compare semantic template fields BEFORE bumping updatedAt!
+    if (prev && isSameTemplatePayload(prev, template)) return;
+
     const normalized: NoteTemplate = {
       ...template,
       isCustom: true,
       updatedAt: Math.max(template.updatedAt ?? Date.now(), (prev?.updatedAt ?? 0) + 1),
     };
     const serialized = JSON.stringify(normalized);
-    if (prev && JSON.stringify(prev) === serialized) return;
 
     let captured: Uint8Array | null = null;
     const listener = (update: Uint8Array, origin: unknown) => {
@@ -277,7 +337,11 @@ export class SpaceManifestSession {
   async connect(params: {
     serverUrl: string;
     authToken: string;
-    onRemoteManifest: (entries: ManifestNoteRecord[], isInitial: boolean) => void;
+    onRemoteManifest: (
+      entries: ManifestNoteRecord[],
+      isInitial: boolean,
+      changedIds?: ReadonlySet<string>
+    ) => void;
     onRemotePolicies?: (policies: ManifestFolderPolicy[]) => void;
     onRemoteTemplates?: (templates: NoteTemplate[]) => void;
     onStatusChange?: (status: 'connecting' | 'synced' | 'offline') => void;
@@ -367,17 +431,44 @@ export class SpaceManifestSession {
       }
 
       if (frame.tag === TAG_UPDATE) {
-        Y.applyUpdate(this.doc, frame.payload, 'remote');
+        // M-12 Fix: Capture exact mutated keys in notesMap/policiesMap/templatesMap so
+        // incremental updates don't force O(N^2) full-manifest reprocessing!
+        const changedNoteIds = new Set<string>();
+        let policiesMutated = false;
+        let templatesMutated = false;
+        const noteObserver = (ev: Y.YMapEvent<string>) => {
+          for (const k of ev.keysChanged) changedNoteIds.add(k);
+        };
+        const policyObserver = (ev: Y.YMapEvent<string>) => {
+          if (ev.keysChanged.size > 0) policiesMutated = true;
+        };
+        const templateObserver = (ev: Y.YMapEvent<string>) => {
+          if (ev.keysChanged.size > 0) templatesMutated = true;
+        };
+        this.notesMap.observe(noteObserver);
+        this.policiesMap.observe(policyObserver);
+        this.templatesMap.observe(templateObserver);
+        try {
+          Y.applyUpdate(this.doc, frame.payload, 'remote');
+        } finally {
+          this.notesMap.unobserve(noteObserver);
+          this.policiesMap.unobserve(policyObserver);
+          this.templatesMap.unobserve(templateObserver);
+        }
         this.initialSynced = true;
-        const policies = this.getAllPolicies();
-        if (policies.length > 0) {
-          params.onRemotePolicies?.(policies);
+        if (policiesMutated) {
+          const policies = this.getAllPolicies();
+          if (policies.length > 0) params.onRemotePolicies?.(policies);
         }
-        const templates = this.getAllTemplates();
-        if (templates.length > 0) {
-          params.onRemoteTemplates?.(templates);
+        if (templatesMutated) {
+          const templates = this.getAllTemplates();
+          if (templates.length > 0) params.onRemoteTemplates?.(templates);
         }
-        params.onRemoteManifest(this.getAllEntries(), false);
+        if (changedNoteIds.size > 0) {
+          const entries = Array.from(changedNoteIds, id => this.getEntry(id))
+            .filter((entry): entry is ManifestNoteRecord => entry !== null);
+          params.onRemoteManifest(entries, false, changedNoteIds);
+        }
       }
     };
 
@@ -406,9 +497,61 @@ export class SpaceManifestSession {
     void this.connect(this.connectParams);
   }
 
+  /**
+   * H-08 Fix: Ensures an open WebSocket connection to the server (when online/authenticated)
+   * and transmits deletion tombstones, returning true ONLY if actually sent over an open socket.
+   */
+  async ensureConnectedAndSendTombstones(params: {
+    serverUrl: string;
+    authToken: string;
+    notes: Array<{ id: string; filePath: string; folderPath: string; title: string }>;
+    timeoutMs?: number;
+  }): Promise<boolean> {
+    if (this.disposed || this.readOnly || !params.authToken.trim()) return false;
+
+    if (!this.isConnected && typeof WebSocket !== 'undefined') {
+      await this.connect({
+        serverUrl: params.serverUrl,
+        authToken: params.authToken,
+        onRemoteManifest: this.connectParams?.onRemoteManifest ?? (() => undefined),
+        onRemotePolicies: this.connectParams?.onRemotePolicies,
+        onRemoteTemplates: this.connectParams?.onRemoteTemplates,
+        onStatusChange: this.connectParams?.onStatusChange,
+      });
+
+      if (!this.isConnected && this.socket) {
+        const ws = this.socket;
+        const timeout = params.timeoutMs ?? 3000;
+        await new Promise<void>((resolve) => {
+          const timer = globalThis.setTimeout(() => done(), timeout);
+          const done = () => {
+            globalThis.clearTimeout(timer);
+            ws.removeEventListener('open', done);
+            ws.removeEventListener('error', done);
+            ws.removeEventListener('close', done);
+            resolve();
+          };
+          ws.addEventListener('open', done);
+          ws.addEventListener('error', done);
+          ws.addEventListener('close', done);
+        });
+      }
+    }
+
+    if (!this.isConnected || this.readOnly || this.disposed) return false;
+    for (const item of params.notes) {
+      this.markDeleted(item);
+    }
+    return this.isConnected;
+  }
+
   upsertEntry(entry: ManifestNoteRecord): void {
     if (this.disposed || this.readOnly) return;
     const prev = this.getEntry(entry.id);
+    // M-13 Fix: Compare semantic content/metadata BEFORE bumping updatedAt so identical
+    // saves never emit redundant WebSocket updates!
+    if (prev && isSameManifestEntryPayload(prev, entry)) return;
+
     const monotonicTs = prev
       ? Math.max(entry.updatedAt, prev.updatedAt + 1)
       : entry.updatedAt;
@@ -417,7 +560,6 @@ export class SpaceManifestSession {
       updatedAt: monotonicTs,
     };
     const serialized = JSON.stringify(normalized);
-    if (prev && JSON.stringify(prev) === serialized) return;
 
     let captured: Uint8Array | null = null;
     const listener = (update: Uint8Array, origin: unknown) => {

@@ -6,8 +6,11 @@ import {
 } from "./attachments";
 import {
   extractBearerToken,
+  generateSixDigitCode,
+  signEmailChallenge,
   signToken,
   signWsTicket,
+  verifyEmailChallenge,
   verifyToken,
   verifyWsTicket,
 } from "./auth";
@@ -31,7 +34,7 @@ import {
   upsertPublishedPage,
   upsertSpaceMember,
 } from "./db";
-import { canRead, canWrite, isRole, type Role } from "./permissions";
+import { canManageMembers, canRead, canWrite, isRole, type Role } from "./permissions";
 import { YjsRoom } from "./yjsRoom";
 
 export { YjsRoom };
@@ -42,6 +45,10 @@ export interface Env {
   DB: D1Database;
   AUTH_SECRET: string;
   MAX_ATTACHMENT_BYTES?: string;
+  /** Must be explicitly `"true"` (local `.dev.vars`) to allow passwordless `/auth/quick-login`. */
+  ALLOW_DEV_QUICK_LOGIN?: string;
+  /** Private service binding. POST /send-code with {email, code, expiresAt}. */
+  LOGIN_MAILER?: Fetcher;
 }
 
 function json(
@@ -87,6 +94,24 @@ export async function handleRequest(
 
   if (segments.length === 2 && segments[0] === "p" && request.method === "GET") {
     return handlePublicPage(env, segments[1]);
+  }
+
+  if (
+    segments.length === 2 &&
+    segments[0] === "auth" &&
+    segments[1] === "request-code" &&
+    request.method === "POST"
+  ) {
+    return handleRequestEmailCode(request, env);
+  }
+
+  if (
+    segments.length === 2 &&
+    segments[0] === "auth" &&
+    segments[1] === "verify-code" &&
+    request.method === "POST"
+  ) {
+    return handleVerifyEmailCode(request, env);
   }
 
   if (
@@ -161,6 +186,10 @@ export async function handleRequest(
     return handleJoinInvite(env, segments[1], authSub);
   }
 
+  if (segments.length === 1 && segments[0] === "spaces" && request.method === "POST") {
+    return handleCreateTeamSpace(request, env, authSub);
+  }
+
   if (segments[0] !== "spaces" || segments.length < 3) {
     return json({ error: "not found" }, 404);
   }
@@ -168,6 +197,8 @@ export async function handleRequest(
   const spaceId = segments[1];
   const rest = segments.slice(2);
 
+  // Legacy quick-login granted all accounts admin here. Quarantine until reviewed.
+  if (spaceId === "team-space") return json({ error: "legacy space requires review" }, 403);
   const dbRole = await getSpaceRole(env.DB, spaceId, authSub);
   const role = dbRole;
   if (!role || !canRead(role)) {
@@ -692,35 +723,37 @@ async function handlePublicPage(env: Env, rawSlug: string): Promise<Response> {
   });
 }
 
-async function handleQuickLogin(request: Request, env: Env): Promise<Response> {
-  let body: { email?: unknown; displayName?: unknown };
-  try {
-    body = (await request.json()) as { email?: unknown; displayName?: unknown };
-  } catch {
-    return json({ error: "invalid json" }, 400);
-  }
-  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-  if (!email || !email.includes("@")) {
-    return json({ error: "valid email required" }, 400);
-  }
+function isDevQuickLoginEnabled(env: Env, request: Request): boolean {
+  return env.ALLOW_DEV_QUICK_LOGIN === "true" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(new URL(request.url).hostname);
+}
+
+async function provisionVerifiedUserSession(
+  env: Env,
+  email: string,
+  rawDisplayName?: unknown,
+): Promise<Response> {
   const emailHash = (await sha256Hex(new TextEncoder().encode(email))).slice(0, 12);
   const userId = `user-${emailHash}`;
   const personalSpaceId = `personal-${emailHash}`;
+  const ownedTeamSpaceId = `team-${emailHash}`;
 
   const nowMs = Date.now();
   await ensureSpace(env.DB, personalSpaceId, `${email} 개인 공간`, nowMs);
   await upsertSpaceMember(env.DB, personalSpaceId, userId, "admin");
-  await ensureSpace(env.DB, "team-space", "팀 공유 공간", nowMs);
-  await upsertSpaceMember(env.DB, "team-space", userId, "admin");
+  // H-01 Fix: Never grant automatic admin on a global shared "team-space".
+  // Provision an isolated user-owned team space; other users can join ONLY via invite link.
+  await ensureSpace(env.DB, ownedTeamSpaceId, `${email} 팀 공간`, nowMs);
+  await upsertSpaceMember(env.DB, ownedTeamSpaceId, userId, "admin");
 
   for (const folderName of ["root", "회의록", "계획", "프로젝트", "자료", "Inbox"]) {
     await ensureFolder(env.DB, personalSpaceId, folderName, folderName, nowMs);
-    await ensureFolder(env.DB, "team-space", folderName, folderName, nowMs);
+    await ensureFolder(env.DB, ownedTeamSpaceId, folderName, folderName, nowMs);
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
   const token = await signToken(
-    { sub: userId, iat: nowSec, exp: nowSec + 60 * 60 * 24 * 90 },
+    { sub: userId, iat: nowSec, exp: nowSec + 60 * 60 * 24 * 30 },
     env.AUTH_SECRET,
   );
 
@@ -728,12 +761,164 @@ async function handleQuickLogin(request: Request, env: Env): Promise<Response> {
     userId,
     email,
     displayName:
-      typeof body.displayName === "string" && body.displayName.trim()
-        ? body.displayName.trim()
+      typeof rawDisplayName === "string" && rawDisplayName.trim()
+        ? rawDisplayName.trim()
         : email.split("@")[0],
     personalSpaceId,
+    ownedTeamSpaceId,
     token,
   });
+}
+
+async function handleRequestEmailCode(request: Request, env: Env): Promise<Response> {
+  let body: { email?: unknown };
+  try {
+    body = (await request.json()) as { email?: unknown };
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json({ error: "valid email required" }, 400);
+  }
+
+  const local = isDevQuickLoginEnabled(env, request);
+  if (!env.AUTH_SECRET || (!local && !env.LOGIN_MAILER)) {
+    return json({ error: "email verification unavailable" }, 503);
+  }
+  const code = generateSixDigitCode();
+  const { challengeToken, expiresAt } = await signEmailChallenge(
+    { email, code },
+    env.AUTH_SECRET,
+  );
+
+  const emailHash = await sha256Hex(new TextEncoder().encode(email));
+  const tokenHash = await sha256Hex(new TextEncoder().encode(challengeToken));
+  const issued = await env.DB.prepare(`
+    INSERT INTO login_challenges(email_hash, token_hash, requested_at, expires_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(email_hash) DO UPDATE SET token_hash=excluded.token_hash,
+      requested_at=excluded.requested_at, expires_at=excluded.expires_at, attempts=0, consumed=0
+    WHERE requested_at <= excluded.requested_at - 60000
+  `).bind(emailHash, tokenHash, Date.now(), expiresAt).run();
+  if (!issued.meta.changes) return json({ error: "retry later" }, 429);
+  if (!local) {
+    const sent = await env.LOGIN_MAILER!.fetch("https://mailer/send-code", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email, code, expiresAt }),
+    }).catch(() => null);
+    if (!sent?.ok) return json({ error: "email delivery failed" }, 503);
+  }
+  return json(
+    {
+      challengeToken,
+      expiresAt,
+      // Expose code ONLY in explicit local dev mode (never in production)
+      ...(local ? { devCode: code } : {}),
+    },
+    200,
+    { "cache-control": "no-store" },
+  );
+}
+
+async function handleVerifyEmailCode(request: Request, env: Env): Promise<Response> {
+  let body: {
+    email?: unknown;
+    code?: unknown;
+    challengeToken?: unknown;
+    displayName?: unknown;
+  };
+  try {
+    body = (await request.json()) as {
+      email?: unknown;
+      code?: unknown;
+      challengeToken?: unknown;
+      displayName?: unknown;
+    };
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const code = typeof body.code === "string" ? body.code.trim() : "";
+  const challengeToken =
+    typeof body.challengeToken === "string" ? body.challengeToken.trim() : "";
+
+  if (!email || !code || !challengeToken) {
+    return json({ error: "email, code, and challengeToken are required" }, 400);
+  }
+
+  const emailHash = await sha256Hex(new TextEncoder().encode(email));
+  const tokenHash = await sha256Hex(new TextEncoder().encode(challengeToken));
+  const attempt = await env.DB.prepare(`
+    UPDATE login_challenges SET attempts=attempts+1
+    WHERE email_hash=? AND token_hash=? AND expires_at>? AND consumed=0 AND attempts<5
+  `).bind(emailHash, tokenHash, Date.now()).run();
+  if (!attempt.meta.changes) return json({ error: "invalid or expired verification code" }, 401);
+  const verified = await verifyEmailChallenge(
+    { challengeToken, email, code },
+    env.AUTH_SECRET,
+  );
+  if (!verified) {
+    return json({ error: "invalid or expired verification code" }, 401);
+  }
+
+  const consumed = await env.DB.prepare(`
+    UPDATE login_challenges SET consumed=1
+    WHERE email_hash=? AND token_hash=? AND expires_at>? AND consumed=0
+  `).bind(emailHash, tokenHash, Date.now()).run();
+  if (!consumed.meta.changes) return json({ error: "verification code already used" }, 401);
+  return provisionVerifiedUserSession(env, email, body.displayName);
+}
+
+async function handleQuickLogin(request: Request, env: Env): Promise<Response> {
+  // H-01 Fix: Disable unverified quick-login unless ALLOW_DEV_QUICK_LOGIN === "true"
+  if (!isDevQuickLoginEnabled(env, request)) {
+    return json(
+      {
+        error: "quick-login disabled; email verification required",
+        code: "EMAIL_VERIFICATION_REQUIRED",
+      },
+      403,
+    );
+  }
+
+  let body: { email?: unknown; displayName?: unknown };
+  try {
+    body = (await request.json()) as { email?: unknown; displayName?: unknown };
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json({ error: "valid email required" }, 400);
+  }
+
+  return provisionVerifiedUserSession(env, email, body.displayName);
+}
+
+async function handleCreateTeamSpace(
+  request: Request,
+  env: Env,
+  userId: string,
+): Promise<Response> {
+  let body: { name?: unknown };
+  try {
+    body = (await request.json()) as { name?: unknown };
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (!name) {
+    return json({ error: "space name required" }, 400);
+  }
+  const spaceId = `team-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const nowMs = Date.now();
+  await ensureSpace(env.DB, spaceId, name, nowMs);
+  await upsertSpaceMember(env.DB, spaceId, userId, "admin");
+  await ensureFolder(env.DB, spaceId, "root", "root", nowMs);
+  return json({ space: { id: spaceId, name, role: "admin" } }, 201);
 }
 
 async function handleGroups(
@@ -747,8 +932,8 @@ async function handleGroups(
     return json({ groups });
   }
   if (request.method === "POST") {
-    if (!canWrite(role)) {
-      return json({ error: "forbidden" }, 403);
+    if (!canManageMembers(role)) {
+      return json({ error: "admin role required to manage groups" }, 403);
     }
     let body: { name?: unknown };
     try {
@@ -775,8 +960,8 @@ async function handleCreateInvite(
   if (request.method !== "POST") {
     return json({ error: "method not allowed" }, 405);
   }
-  if (!canWrite(role)) {
-    return json({ error: "forbidden" }, 403);
+  if (!canManageMembers(role)) {
+    return json({ error: "admin role required to create invite links" }, 403);
   }
   let body: { role?: unknown; groupId?: unknown; ttlDays?: unknown };
   try {
@@ -788,6 +973,9 @@ async function handleCreateInvite(
     typeof body.role === "string" && isRole(body.role) ? body.role : "reader";
   const groupId =
     typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+  if (groupId && !(await listGroups(env.DB, spaceId)).some(group => group.id === groupId)) {
+    return json({ error: "group not found in space" }, 404);
+  }
   const ttlDays =
     typeof body.ttlDays === "number" && body.ttlDays > 0 && body.ttlDays <= 365
       ? body.ttlDays
@@ -817,8 +1005,12 @@ async function handleJoinInvite(
   if (!invite) {
     return json({ error: "invite not found" }, 404);
   }
+  if (invite.space_id === "team-space") return json({ error: "legacy space requires review" }, 403);
   if (invite.expires_at && invite.expires_at < Date.now()) {
     return json({ error: "invite expired" }, 410);
+  }
+  if (invite.group_id && !(await listGroups(env.DB, invite.space_id)).some(group => group.id === invite.group_id)) {
+    return json({ error: "group not found in space" }, 404);
   }
   await upsertSpaceMember(env.DB, invite.space_id, userId, invite.role);
   if (invite.group_id) {
@@ -844,8 +1036,8 @@ async function handleFolderPermissions(
     return json({ permissions });
   }
   if (request.method === "PUT") {
-    if (!canWrite(role)) {
-      return json({ error: "forbidden" }, 403);
+    if (!canManageMembers(role)) {
+      return json({ error: "admin role required to modify folder permissions" }, 403);
     }
     let body: { groupId?: unknown; role?: unknown };
     try {
@@ -857,6 +1049,9 @@ async function handleFolderPermissions(
     const nextRole = body.role === "none" ? "none" : typeof body.role === "string" && isRole(body.role) ? body.role : null;
     if (!groupId || !nextRole) {
       return json({ error: "groupId and valid role required" }, 400);
+    }
+    if (!(await listGroups(env.DB, spaceId)).some(group => group.id === groupId)) {
+      return json({ error: "group not found in space" }, 404);
     }
     await setFolderGroupPermission(env.DB, spaceId, folderId, groupId, nextRole);
     return json({ ok: true, groupId, role: nextRole });

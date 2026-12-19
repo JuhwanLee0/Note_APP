@@ -1,6 +1,10 @@
+import { assetBasename, attachmentDigest, listAssets, readAsset, storeAsset } from './attachmentStorage';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
+  BrowserFsWriteError,
   deleteMarkdownFromActiveBrowserDir,
+  getBrowserVaultIdForPath,
+  hasActiveBrowserDir,
   isFileSystemAccessSupported,
   pickBrowserDirectory,
   readAllMarkdownFromActiveBrowserDir,
@@ -37,7 +41,6 @@ import type {
 
 const STORAGE_PREFIX = 'linknote_demo_vault_v3:';
 const YJS_STORAGE_PREFIX = 'linknote_demo_yjs_v1:';
-const ATTACHMENTS_PREFIX = 'linknote_demo_attachments_v2:';
 const LAST_VAULT_KEY = 'linknote_last_vault_path';
 
 export class SaveConflictError extends Error {
@@ -48,6 +51,15 @@ export class SaveConflictError extends Error {
     this.serverNote = serverNote;
   }
 }
+
+export class StorageWriteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageWriteError';
+  }
+}
+
+export { BrowserFsWriteError };
 
 export class VaultMismatchError extends Error {
   readonly expectedVaultId: string;
@@ -93,6 +105,10 @@ function simpleHash(input: string): string {
 
 function deriveDemoVaultId(rootPath: string): string {
   const norm = (rootPath || '~/Documents/LinkNote-Demo').trim();
+  const browserUuid = getBrowserVaultIdForPath(rootPath);
+  if (browserUuid) {
+    return `fs-${browserUuid}`;
+  }
   return `demo-${simpleHash(norm)}`;
 }
 
@@ -108,6 +124,7 @@ interface StoredDemoNote {
 let activeDemoVaultId = deriveDemoVaultId('~/Documents/LinkNote-Demo');
 const memoryDemoVaults = new Map<string, StoredDemoNote[]>();
 const memoryDemoYjs = new Map<string, YjsPersistedState>();
+const browserDirKeyByVaultId = new Map<string, string>();
 
 function checkDemoVaultId(requested?: string | null): string {
   if (requested && requested !== activeDemoVaultId) {
@@ -238,7 +255,7 @@ tags: ["독서", "기록"]
 
 function loadDemoStoredNotes(vaultId = activeDemoVaultId): StoredDemoNote[] {
   const key = `${STORAGE_PREFIX}${vaultId}`;
-  if (typeof localStorage === 'undefined') {
+  if (browserDirKeyByVaultId.has(vaultId) || typeof localStorage === 'undefined') {
     if (!memoryDemoVaults.has(vaultId)) {
       const initial =
         vaultId === deriveDemoVaultId('~/Documents/LinkNote-Demo')
@@ -260,22 +277,32 @@ function loadDemoStoredNotes(vaultId = activeDemoVaultId): StoredDemoNote[] {
       return initial;
     }
     return JSON.parse(raw) as StoredDemoNote[];
-  } catch {
-    return createSeedStoredNotes();
+  } catch (err) {
+    throw new StorageWriteError(`브라우저 저장소 로드 실패: ${String(err)}`);
   }
 }
 
 function saveDemoStoredNotes(notes: StoredDemoNote[], vaultId = activeDemoVaultId): void {
-  memoryDemoVaults.set(
-    vaultId,
-    notes.map((n) => ({ ...n }))
-  );
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(`${STORAGE_PREFIX}${vaultId}`, JSON.stringify(notes));
-  } catch {
-    // Ignore storage quota errors in demo mode
+  const snapshot = notes.map((n) => ({ ...n }));
+  // A real directory is authoritative. Avoid a second fallible commit to localStorage.
+  if (!browserDirKeyByVaultId.has(vaultId) && typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(`${STORAGE_PREFIX}${vaultId}`, JSON.stringify(snapshot));
+    } catch (err) {
+      // H-11 Fix: Never silently drop storage quota / write failures while mutating memory!
+      throw new StorageWriteError(
+        `브라우저 저장소 기록 실패(용량 부족 가능성): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
   }
+  memoryDemoVaults.set(vaultId, snapshot);
+}
+
+function browserDirKeyFor(vaultId: string): string | null {
+  const mapped = browserDirKeyByVaultId.get(vaultId);
+  return mapped && hasActiveBrowserDir(mapped) ? mapped : null;
 }
 
 function toDemoMetadata(stored: StoredDemoNote): NoteMetadataRecord {
@@ -294,7 +321,7 @@ function toDemoMetadata(stored: StoredDemoNote): NoteMetadataRecord {
   };
 }
 
-export const vaultAdapter = {
+const adapter = {
   isTauri: isTauriEnv,
 
   async pickVaultDirectory(): Promise<string | null> {
@@ -320,17 +347,16 @@ export const vaultAdapter = {
     if (isTauriEnv()) {
       const info = await ipc.openVault(rootPath);
       setSavedVaultPath(info.rootPath);
-      const metas = await ipc.listNotes();
-      const notes = await Promise.all(metas.map((m) => ipc.readNote(m.filePath)));
+      // M-10 Fix: Single batch IPC query instead of listNotes() + N separate readNote() IPC calls
+      const notes = await ipc.listNoteDocuments();
       return { info, notes };
     }
 
     const cleanRoot = rootPath || '~/Documents/LinkNote-Demo';
     const vaultId = deriveDemoVaultId(cleanRoot);
-    activeDemoVaultId = vaultId;
 
-    if (setActiveBrowserDirPath(cleanRoot)) {
-      const diskFiles = await readAllMarkdownFromActiveBrowserDir();
+    if (hasActiveBrowserDir(cleanRoot)) {
+      const diskFiles = await readAllMarkdownFromActiveBrowserDir(cleanRoot);
       if (diskFiles) {
         const storedFromDisk: StoredDemoNote[] = diskFiles.map((f) => {
           const idMatch = f.rawContent.match(/linknote_id:\s*["']?([^"'\n]+)["']?/);
@@ -344,8 +370,11 @@ export const vaultAdapter = {
             updatedAt: f.updatedAt,
           };
         });
-        saveDemoStoredNotes(storedFromDisk, vaultId);
         const notes = storedFromDisk.map(toNoteDocument);
+        browserDirKeyByVaultId.set(vaultId, cleanRoot);
+        saveDemoStoredNotes(storedFromDisk, vaultId);
+        setActiveBrowserDirPath(cleanRoot);
+        activeDemoVaultId = vaultId;
         return {
           info: {
             vaultId,
@@ -359,6 +388,8 @@ export const vaultAdapter = {
 
     const stored = loadDemoStoredNotes(vaultId);
     const notes = stored.map(toNoteDocument);
+    setActiveBrowserDirPath(cleanRoot);
+    activeDemoVaultId = vaultId;
     return {
       info: {
         vaultId,
@@ -442,9 +473,12 @@ export const vaultAdapter = {
       updatedAt: now,
     };
 
+    const dirKey = browserDirKeyFor(vaultId);
+    if (dirKey) {
+      await writeMarkdownToActiveBrowserDir(record.filePath, record.rawContent, dirKey, null);
+    }
     stored.unshift(record);
     saveDemoStoredNotes(stored, vaultId);
-    void writeMarkdownToActiveBrowserDir(record.filePath, record.rawContent);
     return toNoteDocument(record);
   },
 
@@ -485,9 +519,12 @@ export const vaultAdapter = {
       contentHash: simpleHash(nextRaw),
       updatedAt: Date.now(),
     };
+    const dirKey = browserDirKeyFor(vaultId);
+    if (dirKey) {
+      await writeMarkdownToActiveBrowserDir(updated.filePath, updated.rawContent, dirKey, note.rawContent);
+    }
     stored[idx] = updated;
     saveDemoStoredNotes(stored, vaultId);
-    void writeMarkdownToActiveBrowserDir(updated.filePath, updated.rawContent);
     return toDemoMetadata(updated);
   },
 
@@ -543,16 +580,19 @@ export const vaultAdapter = {
       updatedAt: now,
     };
 
+    const dirKey = browserDirKeyFor(checkedVault);
+    if (dirKey) {
+      await writeMarkdownToActiveBrowserDir(updated.filePath, updated.rawContent, dirKey, existing.rawContent);
+    }
     stored[idx] = updated;
     saveDemoStoredNotes(stored, checkedVault);
-    void writeMarkdownToActiveBrowserDir(updated.filePath, updated.rawContent);
     return toNoteDocument(updated);
   },
 
   async searchNotes(
     query: string,
     notesSnapshot?: NoteDocument[],
-    options?: { limit?: number; offset?: number }
+    options?: { limit?: number; offset?: number; after?: SearchResult }
   ): Promise<SearchResult[]> {
     const q = query.normalize('NFC').trim().toLowerCase();
     const limit = options?.limit ?? 30;
@@ -560,7 +600,7 @@ export const vaultAdapter = {
     if (!q || limit <= 0) return [];
 
     if (isTauriEnv()) {
-      return ipc.searchNotes(query, limit, offset);
+      return ipc.searchNotes(query, limit, offset, options?.after);
     }
 
     const notes = notesSnapshot ?? loadDemoStoredNotes(activeDemoVaultId).map(toNoteDocument);
@@ -592,9 +632,13 @@ export const vaultAdapter = {
       }
     }
 
-    return results
-      .sort((a, b) => b.rank - a.rank)
-      .slice(offset, offset + limit);
+    const compare = (a: SearchResult, b: SearchResult) =>
+      b.rank - a.rank || a.title.localeCompare(b.title) ||
+      (a.noteId < b.noteId ? -1 : a.noteId === b.noteId ? 0 : 1);
+    const after = options?.after;
+    const page = after ? results.filter(item => compare(item, after) > 0) : results;
+    const start = after ? 0 : offset;
+    return page.sort(compare).slice(start, start + limit);
   },
 
   async getBacklinks(
@@ -618,79 +662,55 @@ export const vaultAdapter = {
     bytes: Uint8Array,
     vaultId?: string | null
   ): Promise<AttachmentRecord> {
+    const clean = fileName.normalize('NFC').replace(/[\s\\/:*?"<>|()#%\[\]]+/g, '-');
     if (isTauriEnv()) {
-      return ipc.saveAttachment({
-        vaultId: vaultId ?? null,
-        noteFilePath,
-        fileName,
-        bytes: Array.from(bytes),
-      });
+      return ipc.saveAttachment({ vaultId: vaultId ?? null, noteFilePath, fileName: clean, bytes: Array.from(bytes) });
     }
+    const vault = checkDemoVaultId(vaultId);
+    const folder = deriveFolderPath(noteFilePath);
+    const hash = await attachmentDigest(bytes);
+    const dot = clean.lastIndexOf('.');
+    const name = dot > 0
+      ? clean.slice(0, dot) + '-' + hash.slice(0, 8) + clean.slice(dot).toLowerCase()
+      : clean + '-' + hash.slice(0, 8);
+    return vaultAdapter.restoreAttachment(noteFilePath, (folder ? folder + '/' : '') + 'assets/' + name, bytes, vault);
+  },
 
-    const checkedVault = checkDemoVaultId(vaultId);
+  async readAttachmentBytes(relPath: string, vaultId: string): Promise<Uint8Array> {
+    assetBasename(relPath);
+    if (isTauriEnv()) return new Uint8Array(await ipc.readAttachmentBytes(relPath, vaultId));
+    return readAsset(checkDemoVaultId(vaultId), relPath);
+  },
+
+  async restoreAttachment(noteFilePath: string, relPath: string, bytes: Uint8Array, vaultId: string): Promise<AttachmentRecord> {
+    const fileName = assetBasename(relPath);
     const folderPath = deriveFolderPath(noteFilePath);
-    const hashBuffer =
-      typeof crypto !== 'undefined' && crypto.subtle
-        ? await crypto.subtle.digest('SHA-256', bytes as unknown as BufferSource)
-        : null;
-    const sha256 = hashBuffer
-      ? Array.from(new Uint8Array(hashBuffer))
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('')
-      : simpleHash(fileName + bytes.byteLength).padEnd(64, '0');
-    const dot = fileName.lastIndexOf('.');
-    const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
-    const ext = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : '';
-    const storedName = ext
-      ? `${stem}-${sha256.slice(0, 8)}.${ext}`
-      : `${stem}-${sha256.slice(0, 8)}`;
-    const relPath = folderPath ? `${folderPath}/assets/${storedName}` : `assets/${storedName}`;
-    const record: AttachmentRecord = {
-      id: `att-${sha256.slice(0, 12)}`,
-      noteId: null,
-      relPath,
-      markdownLink: `assets/${storedName}`,
-      folderPath,
-      sha256,
-      mimeType:
-        ext === 'pdf'
-          ? 'application/pdf'
-          : ext
-          ? `image/${ext}`
-          : 'application/octet-stream',
-      sizeBytes: bytes.byteLength,
-      ocrStatus:
-        ext === 'pdf' || ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'done' : 'skipped',
-      ocrText: '',
-      updatedAt: Date.now(),
-    };
-
-    if (typeof localStorage !== 'undefined') {
-      try {
-        const key = `${ATTACHMENTS_PREFIX}${checkedVault}`;
-        const existing: AttachmentRecord[] = JSON.parse(localStorage.getItem(key) ?? '[]');
-        const filtered = existing.filter((a) => a.relPath !== record.relPath);
-        filtered.unshift(record);
-        localStorage.setItem(key, JSON.stringify(filtered));
-      } catch {
-        // ignore quota errors
-      }
+    const markdownLink = 'assets/' + fileName;
+    if (relPath !== (folderPath ? folderPath + '/' : '') + markdownLink) throw new Error('첨부파일 폴더 불일치');
+    if (isTauriEnv()) {
+      return ipc.restoreAttachment({ vaultId, noteFilePath, fileName, bytes: Array.from(bytes) });
     }
+    checkDemoVaultId(vaultId);
+    const sha256 = await attachmentDigest(bytes);
+    const ext = fileName.split('.').pop()?.toLowerCase();
+    const mimeType = ext === 'pdf' ? 'application/pdf'
+      : ext && ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic'].includes(ext)
+        ? 'image/' + (ext === 'jpg' ? 'jpeg' : ext) : 'application/octet-stream';
+    const record: AttachmentRecord = {
+      id: crypto.randomUUID(), noteId: null, relPath, markdownLink, folderPath, sha256, mimeType,
+      sizeBytes: bytes.byteLength, ocrStatus: 'skipped', ocrText: '', updatedAt: Date.now(),
+    };
+    await storeAsset(checkDemoVaultId(vaultId), record, bytes);
     return record;
   },
 
   async listAttachments(folderPath?: string | null): Promise<AttachmentRecord[]> {
-    if (isTauriEnv()) {
-      return ipc.listAttachments(folderPath);
-    }
-    if (typeof localStorage === 'undefined') return [];
-    try {
-      const key = `${ATTACHMENTS_PREFIX}${activeDemoVaultId}`;
-      const all: AttachmentRecord[] = JSON.parse(localStorage.getItem(key) ?? '[]');
-      return folderPath ? all.filter((a) => a.folderPath === folderPath) : all;
-    } catch {
-      return [];
-    }
+    if (isTauriEnv()) return ipc.listAttachments(folderPath);
+    const vault = activeDemoVaultId;
+    const records = typeof indexedDB === 'undefined' ? [] : await listAssets(vault);
+    // Legacy localStorage rows contained no bytes. Leave them untouched but
+    // do not let them block a verified download or backup restore.
+    return records.filter(r => folderPath == null || r.folderPath === folderPath).sort((a,b) => b.updatedAt - a.updatedAt);
   },
 
   async renameNote(
@@ -733,6 +753,7 @@ export const vaultAdapter = {
     stored[targetIdx] = updatedTarget;
 
     let updatedBacklinkCount = 0;
+    const rewrittenBacklinks: [StoredDemoNote, string][] = [];
     for (let i = 0; i < stored.length; i += 1) {
       if (i === targetIdx) continue;
       const res = rewriteWikiLinks(
@@ -744,12 +765,31 @@ export const vaultAdapter = {
       );
       if (res.replacements > 0) {
         updatedBacklinkCount += res.replacements;
-        stored[i] = {
+        const nextBl: StoredDemoNote = {
           ...stored[i],
           rawContent: res.content,
           contentHash: simpleHash(res.content),
           updatedAt: Date.now(),
         };
+        rewrittenBacklinks.push([nextBl, stored[i].rawContent]);
+        stored[i] = nextBl;
+      }
+    }
+
+    // H-04 & H-11 Fix: Write & verify destination file + backlinks BEFORE deleting old file!
+    const dirKey = browserDirKeyFor(checkedVault);
+    if (dirKey) {
+      await writeMarkdownToActiveBrowserDir(
+        updatedTarget.filePath,
+        updatedTarget.rawContent,
+        dirKey,
+        oldFilePath === updatedTarget.filePath ? oldNote.rawContent : null
+      );
+      for (const [bl, previous] of rewrittenBacklinks) {
+        await writeMarkdownToActiveBrowserDir(bl.filePath, bl.rawContent, dirKey, previous);
+      }
+      if (oldFilePath !== updatedTarget.filePath) {
+        await deleteMarkdownFromActiveBrowserDir(oldFilePath, dirKey, oldNote.rawContent);
       }
     }
 
@@ -802,26 +842,31 @@ export const vaultAdapter = {
       lastExportedHash: payload.lastExportedHash ?? prev?.lastExportedHash ?? null,
       updatedAt: Date.now(),
     };
-    memoryDemoYjs.set(key, record);
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem(key, JSON.stringify(record));
-      } catch {
-        // ignore quota errors
+      } catch (err) {
+        throw new StorageWriteError(`공동 편집 상태 저장 실패: ${String(err)}`);
       }
     }
+    memoryDemoYjs.set(key, record);
   },
 
   async deleteNote(filePath: string, vaultId?: string | null): Promise<void> {
     if (isTauriEnv()) {
-      // In Tauri mode, overwrite with soft-deleted archive marker or remove via fs if needed
+      // H-02 Fix: Move original file to .trash and remove from SQLite index via Rust IPC
+      await ipc.deleteNote(filePath, vaultId);
       return;
     }
     const checkedVault = checkDemoVaultId(vaultId);
+    const dirKey = browserDirKeyFor(checkedVault);
     const stored = loadDemoStoredNotes(checkedVault);
+    const current = stored.find((n) => n.filePath === filePath);
+    if (dirKey && current) {
+      await deleteMarkdownFromActiveBrowserDir(filePath, dirKey, current.rawContent);
+    }
     const next = stored.filter((n) => n.filePath !== filePath);
     saveDemoStoredNotes(next, checkedVault);
-    void deleteMarkdownFromActiveBrowserDir(filePath);
   },
 
   async moveNote(
@@ -834,14 +879,8 @@ export const vaultAdapter = {
     const currentFolder = deriveFolderPath(oldFilePath);
 
     if (isTauriEnv()) {
-      const existing = await ipc.readNote(oldFilePath);
-      if (currentFolder === cleanTarget) return existing;
-      return ipc.createNote({
-        vaultId: vaultId ?? null,
-        folderPath: cleanTarget || null,
-        title: existing.title,
-        content: existing.content,
-      });
+      // H-03 Fix: Use dedicated Rust move_note command that preserves exact UUID, frontmatter & backlinks
+      return ipc.moveNote(oldFilePath, cleanTarget || null, vaultId);
     }
 
     const checkedVault = checkDemoVaultId(vaultId);
@@ -876,6 +915,7 @@ export const vaultAdapter = {
     };
     stored[idx] = moved;
 
+    const rewrittenBacklinks: [StoredDemoNote, string][] = [];
     for (let i = 0; i < stored.length; i += 1) {
       if (i === idx) continue;
       const res = rewriteWikiLinks(
@@ -886,18 +926,29 @@ export const vaultAdapter = {
         newNoExt
       );
       if (res.replacements > 0) {
-        stored[i] = {
+        const nextBl: StoredDemoNote = {
           ...stored[i],
           rawContent: res.content,
           contentHash: simpleHash(res.content),
           updatedAt: Date.now(),
         };
+        rewrittenBacklinks.push([nextBl, stored[i].rawContent]);
+        stored[i] = nextBl;
       }
     }
 
+    // H-04 Fix: Strictly serialized move on real browser directory:
+    // 1. Write & verify destination file -> 2. Write & verify backlinks -> 3. Delete source file -> 4. Commit store!
+    const dirKey = browserDirKeyFor(checkedVault);
+    if (dirKey) {
+      await writeMarkdownToActiveBrowserDir(moved.filePath, moved.rawContent, dirKey, null);
+      for (const [bl, previous] of rewrittenBacklinks) {
+        await writeMarkdownToActiveBrowserDir(bl.filePath, bl.rawContent, dirKey, previous);
+      }
+      await deleteMarkdownFromActiveBrowserDir(oldFilePath, dirKey, existing.rawContent);
+    }
+
     saveDemoStoredNotes(stored, checkedVault);
-    void deleteMarkdownFromActiveBrowserDir(oldFilePath);
-    void writeMarkdownToActiveBrowserDir(moved.filePath, moved.rawContent);
     return toNoteDocument(moved);
   },
 
@@ -912,50 +963,62 @@ export const vaultAdapter = {
       assignee: string | null;
       tags: string[];
       updatedAt: number;
+      expectedHash?: string | null;
     },
     vaultId?: string | null
   ): Promise<NoteDocument> {
     if (isTauriEnv()) {
-      try {
-        const existing = await ipc.readNote(record.filePath);
-        const saved = await ipc.saveNote({
-          vaultId: vaultId ?? null,
-          filePath: record.filePath,
-          title: record.title,
-          content: record.content,
-          expectedHash: existing.contentHash,
-        });
-        await ipc.updateNoteMetadata({
-          vaultId: vaultId ?? null,
-          filePath: saved.note.filePath,
-          title: record.title,
-          status: record.status,
-          dueDate: record.dueDate,
-          assignee: record.assignee,
-          tags: record.tags,
-          expectedHash: saved.note.contentHash,
-        });
-        return ipc.readNote(saved.note.filePath);
-      } catch {
-        const folderPath = deriveFolderPath(record.filePath) || null;
-        return ipc.createNote({
-          vaultId: vaultId ?? null,
-          folderPath,
-          title: record.title,
-          content: record.content,
-        });
-      }
+      // H-06 & H-07 Fix: Dedicated atomic Rust command preserving remote `id` & checking conflicts
+      return ipc.upsertSyncedNote({
+        vaultId: vaultId ?? null,
+        id: record.id,
+        filePath: record.filePath,
+        title: record.title,
+        content: record.content,
+        status: record.status,
+        dueDate: record.dueDate,
+        assignee: record.assignee,
+        tags: record.tags,
+        updatedAt: record.updatedAt,
+        expectedHash: record.expectedHash ?? null,
+      });
     }
 
     const checkedVault = checkDemoVaultId(vaultId);
     const stored = loadDemoStoredNotes(checkedVault);
-    const existingIdx = stored.findIndex(
-      (n) => n.id === record.id || n.filePath === record.filePath
-    );
+    const byIdIdx = stored.findIndex((n) => n.id === record.id);
+    const byPathIdx = stored.findIndex((n) => n.filePath.toLowerCase() === record.filePath.toLowerCase());
+
+    // If a DIFFERENT note ID already occupies record.filePath, allocate a non-colliding path
+    let resolvedFilePath = record.filePath;
+    if (byPathIdx >= 0 && stored[byPathIdx].id !== record.id) {
+      const folder = deriveFolderPath(record.filePath);
+      const stem = (record.filePath.split('/').pop() || '동기화 노트').replace(/\.md$/i, '');
+      const existingLower = new Set(stored.filter((n) => n.id !== record.id).map((n) => n.filePath.toLowerCase()));
+      let attempt = 2;
+      while (true) {
+        const cand = folder ? `${folder}/${stem} ${attempt}.md` : `${stem} ${attempt}.md`;
+        if (!existingLower.has(cand.toLowerCase())) {
+          resolvedFilePath = cand;
+          break;
+        }
+        attempt += 1;
+      }
+    }
+
+    const existingIdx = byIdIdx;
+    if (existingIdx < 0 && record.expectedHash) throw new Error("동기화 대상 노트가 사라졌습니다.");
     const prev = existingIdx >= 0 ? stored[existingIdx] : null;
 
-    if (prev && prev.filePath !== record.filePath) {
-      void deleteMarkdownFromActiveBrowserDir(prev.filePath);
+    // H-07 Fix: Validate expectedHash if provided
+    if (prev && record.expectedHash && prev.contentHash !== record.expectedHash) {
+      throw new SaveConflictError({
+        id: prev.id,
+        filePath: prev.filePath,
+        title: prev.title,
+        contentHash: prev.contentHash,
+        updatedAt: prev.updatedAt,
+      });
     }
 
     const baseFrontmatter = prev
@@ -972,12 +1035,23 @@ export const vaultAdapter = {
 
     const nextStored: StoredDemoNote = {
       id: record.id,
-      filePath: record.filePath,
+      filePath: resolvedFilePath,
       title: record.title,
       rawContent: nextRaw,
       contentHash: simpleHash(nextRaw),
       updatedAt: record.updatedAt,
     };
+
+    // H-04 & H-11 Fix: Write & verify new path BEFORE deleting old path on remote rename/move
+    const dirKey = browserDirKeyFor(checkedVault);
+    if (dirKey) {
+      if (prev && prev.filePath !== nextStored.filePath) {
+        await writeMarkdownToActiveBrowserDir(nextStored.filePath, nextStored.rawContent, dirKey, null);
+        await deleteMarkdownFromActiveBrowserDir(prev.filePath, dirKey, prev.rawContent);
+      } else {
+        await writeMarkdownToActiveBrowserDir(nextStored.filePath, nextStored.rawContent, dirKey, prev?.rawContent ?? null);
+      }
+    }
 
     if (existingIdx >= 0) {
       stored[existingIdx] = nextStored;
@@ -985,7 +1059,6 @@ export const vaultAdapter = {
       stored.unshift(nextStored);
     }
     saveDemoStoredNotes(stored, checkedVault);
-    void writeMarkdownToActiveBrowserDir(nextStored.filePath, nextStored.rawContent);
     return toNoteDocument(nextStored);
   },
 
@@ -1053,4 +1126,28 @@ export const vaultAdapter = {
       updatedAt: doc.updatedAt,
     };
   },
+};
+
+// Browser writes commit an entire vault snapshot, so two independent note writes
+// must not both start from the same snapshot and erase each other's updates.
+let browserWrites = Promise.resolve();
+function serializeBrowserWrite<A extends unknown[], R>(write: (...args: A) => Promise<R>) {
+  return (...args: A) => {
+    if (isTauriEnv()) return write(...args);
+    const result = browserWrites.then(() => write(...args));
+    browserWrites = result.then(() => undefined, () => undefined);
+    return result;
+  };
+}
+
+export const vaultAdapter = {
+  ...adapter,
+  openVault: serializeBrowserWrite(adapter.openVault),
+  createNote: serializeBrowserWrite(adapter.createNote),
+  saveNote: serializeBrowserWrite(adapter.saveNote),
+  updateNoteMetadata: serializeBrowserWrite(adapter.updateNoteMetadata),
+  renameNote: serializeBrowserWrite(adapter.renameNote),
+  moveNote: serializeBrowserWrite(adapter.moveNote),
+  deleteNote: serializeBrowserWrite(adapter.deleteNote),
+  upsertSyncedNote: serializeBrowserWrite(adapter.upsertSyncedNote),
 };

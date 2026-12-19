@@ -10,6 +10,8 @@ export interface FolderSyncConfig {
   role?: 'reader' | 'editor' | 'admin';
   /** True when the user explicitly opted this folder out of auto-sync ("이 기기에만 보관"). */
   excluded?: boolean;
+  /** Preserves the remote spaceId this folder synced with prior to exclusion (H-08 cleanup). */
+  previousSpaceId?: string | null;
   /** Non-null when excluded via an ancestor folder (computed at lookup time). */
   excludedByAncestor?: string | null;
   updatedAt: number;
@@ -136,4 +138,18 @@ export interface SaveYjsStatePayload {
   noteId: string;
   stateBlob: number[];
   lastExportedHash?: string | null;
+}
+
+export interface UpsertSyncedNotePayload {
+  vaultId?: string | null;
+  id: string;
+  filePath: string;
+  title: string;
+  content: string;
+  status: NoteStatus;
+  dueDate?: string | null;
+  assignee?: string | null;
+  tags?: string[];
+  updatedAt: number;
+  expectedHash?: string | null;
 }

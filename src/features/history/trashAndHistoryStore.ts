@@ -48,9 +48,16 @@ function saveJson<T>(key: string, value: T): void {
   }
 }
 
-function pruneExpiredTrash(items: TrashedNote[]): TrashedNote[] {
+export function pruneExpiredTrash(items: TrashedNote[]): TrashedNote[] {
   const cutoff = Date.now() - THIRTY_DAYS_MS;
-  return items.filter((item) => item.deletedAt >= cutoff).slice(0, 100);
+  const counts = new Map<string, number>();
+  // moveToTrash prepends new entries, preserving order for equal timestamps.
+  return items.filter((item) => {
+    const count = counts.get(item.vaultId) ?? 0;
+    if (item.deletedAt < cutoff || count >= 100) return false;
+    counts.set(item.vaultId, count + 1);
+    return true;
+  });
 }
 
 interface TrashAndHistoryState {
@@ -102,7 +109,7 @@ export const useTrashAndHistoryStore = create<TrashAndHistoryState>((set, get) =
   },
 
   getVaultTrash: (vaultId) => {
-    return get().trash.filter((item) => item.vaultId === vaultId);
+    return pruneExpiredTrash(get().trash).filter((item) => item.vaultId === vaultId);
   },
 
   recordVersion: (vaultId, note, reason = 'auto') => {
