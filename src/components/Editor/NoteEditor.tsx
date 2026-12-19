@@ -15,14 +15,16 @@ import {
   Heading2,
   Heading3,
   Italic,
+  LayoutTemplate,
   Link2,
   List,
   Minus,
   Paperclip,
   Plus,
   Quote,
-  Sparkles,
+  Search,
   Strikethrough,
+  X,
 } from 'lucide-react';
 import {
   WikiLinkExtension,
@@ -63,10 +65,13 @@ export function NoteEditor({
   const isComposingRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
+  const lastLocalMarkdownRef = useRef<string>(note.content);
   const activeNoteIdRef = useRef<string>(note.id);
   const isHydratingRef = useRef<boolean>(false);
   const pendingSaveRef = useRef<{ noteId: string; markdown: string } | null>(null);
   const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
+  const hasDeferredRemoteRef = useRef<boolean>(false);
+  const [remoteSyncTick, setRemoteSyncTick] = useState(0);
   const onSaveMarkdownRef = useRef(onSaveMarkdown);
   onSaveMarkdownRef.current = onSaveMarkdown;
 
@@ -82,7 +87,13 @@ export function NoteEditor({
     pendingSaveRef.current = null;
     const nextPromise = inFlightSaveRef.current
       .catch(() => undefined)
-      .then(() => Promise.resolve(onSaveMarkdownRef.current(pending.markdown, pending.noteId)));
+      .then(() => Promise.resolve(onSaveMarkdownRef.current(pending.markdown, pending.noteId)))
+      .finally(() => {
+        if (hasDeferredRemoteRef.current && pendingSaveRef.current === null) {
+          hasDeferredRemoteRef.current = false;
+          setRemoteSyncTick((t) => t + 1);
+        }
+      });
     inFlightSaveRef.current = nextPromise;
     return nextPromise;
   }, []);
@@ -141,7 +152,7 @@ export function NoteEditor({
     editorProps: {
       attributes: {
         class:
-          'prose prose-invert prose-zinc max-w-none focus:outline-none min-h-[60vh] px-1 py-2 text-zinc-100 leading-relaxed',
+          'max-w-none focus:outline-none min-h-[58vh] px-0.5 py-2 text-[var(--text-primary)]',
       },
       handleDOMEvents: {
         compositionstart: () => {
@@ -150,6 +161,22 @@ export function NoteEditor({
         },
         compositionend: () => {
           isComposingRef.current = false;
+          if (pendingSaveRef.current) {
+            if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = window.setTimeout(() => {
+              saveTimerRef.current = null;
+              void flushPendingSave();
+            }, 20);
+          } else if (hasDeferredRemoteRef.current) {
+            hasDeferredRemoteRef.current = false;
+            setRemoteSyncTick((t) => t + 1);
+          }
+          return false;
+        },
+        blur: () => {
+          if (pendingSaveRef.current) {
+            void flushPendingSave();
+          }
           return false;
         },
         click: (_view, event) => {
@@ -248,16 +275,21 @@ export function NoteEditor({
         markdown?: { getMarkdown: () => string };
       };
       const md = storage.markdown?.getMarkdown() ?? ed.getText();
+      lastLocalMarkdownRef.current = md;
       pendingSaveRef.current = {
         noteId: activeNoteIdRef.current,
         markdown: md,
       };
 
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      // Even while Korean IME is composing the last syllable (common in macOS Safari),
+      // still flush outbound save after a short debounce so peers see updates immediately.
+      // Incoming setContent hydration still guards on !isComposingRef.current to protect IME.
+      const delay = isComposingRef.current ? 220 : 80;
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
         void flushPendingSave();
-      }, 220);
+      }, delay);
     },
   });
 
@@ -288,6 +320,7 @@ export function NoteEditor({
       }
       lastLoadedNoteIdRef.current = note.id;
       activeNoteIdRef.current = note.id;
+      lastLocalMarkdownRef.current = note.content;
       isHydratingRef.current = true;
       try {
         editor.commands.setContent(preprocessWikiLinksForEditor(note.content), {
@@ -299,17 +332,37 @@ export function NoteEditor({
       setSlashMenu((prev) => ({ ...prev, open: false }));
       setWikiMenu((prev) => ({ ...prev, open: false }));
       setSelectionBar((prev) => ({ ...prev, visible: false }));
-    } else if (!editor.isFocused && currentMd.trim() !== note.content.trim()) {
+    } else if (
+      currentMd.trim() !== note.content.trim() &&
+      lastLocalMarkdownRef.current.trim() !== note.content.trim()
+    ) {
+      if (isComposingRef.current || pendingSaveRef.current !== null) {
+        // Defer applying remote update until IME composition / pending local save finishes
+        hasDeferredRemoteRef.current = true;
+        return;
+      }
+      hasDeferredRemoteRef.current = false;
+      const wasFocused = editor.isFocused;
+      const prevFrom = editor.state.selection.from;
+      const prevTo = editor.state.selection.to;
+      lastLocalMarkdownRef.current = note.content;
       isHydratingRef.current = true;
       try {
         editor.commands.setContent(preprocessWikiLinksForEditor(note.content), {
           emitUpdate: false,
         });
+        if (wasFocused) {
+          const maxPos = Math.max(1, editor.state.doc.content.size);
+          editor.commands.setTextSelection({
+            from: Math.min(prevFrom, maxPos),
+            to: Math.min(prevTo, maxPos),
+          });
+        }
       } finally {
         isHydratingRef.current = false;
       }
     }
-  }, [editor, flushPendingSave, note.id, note.content]);
+  }, [editor, flushPendingSave, note.id, note.content, remoteSyncTick]);
 
   // Issue 08 Fix: Flush pending save on unmount (e.g., switching to Graph/Table/Kanban/Calendar)
   useEffect(() => {
@@ -402,7 +455,7 @@ export function NoteEditor({
       run: () => {
         const rendered = renderTemplate(tpl.content, {
           title: note.title,
-          author: '선교회 멤버',
+          author: '사용자',
         });
         deleteIfTriggered()
           .insertContent(preprocessWikiLinksForEditor(rendered))
@@ -420,15 +473,51 @@ export function NoteEditor({
     );
   }, [editor, note.title, slashMenu.from, slashMenu.open, slashMenu.query, slashMenu.to, templates]);
 
-  const wikiSuggestions = useMemo(() => {
+  const wikiSearchInputRef = useRef<HTMLInputElement>(null);
+
+  const { wikiSuggestions, wikiTotalMatches } = useMemo(() => {
     const q = wikiMenu.query.normalize('NFC').trim().toLowerCase();
-    const filtered = allNotes.filter((n) => {
-      if (n.id === note.id) return false;
-      if (!q) return true;
-      return n.title.normalize('NFC').toLowerCase().includes(q);
+    const currentFolder = note.filePath.includes('/')
+      ? note.filePath.slice(0, note.filePath.lastIndexOf('/'))
+      : '';
+
+    const scored: Array<{ note: NoteDocument; score: number }> = [];
+    for (const n of allNotes) {
+      if (n.id === note.id) continue;
+      const titleNorm = n.title.normalize('NFC').toLowerCase();
+      const pathNorm = n.filePath.normalize('NFC').toLowerCase();
+      const folder = n.filePath.includes('/')
+        ? n.filePath.slice(0, n.filePath.lastIndexOf('/'))
+        : '';
+      const sameFolderBonus = currentFolder && folder === currentFolder ? 15 : 0;
+
+      if (!q) {
+        scored.push({ note: n, score: sameFolderBonus });
+        continue;
+      }
+
+      let matchScore = 0;
+      if (titleNorm === q) matchScore = 120;
+      else if (titleNorm.startsWith(q)) matchScore = 100;
+      else if (titleNorm.includes(q)) matchScore = 70;
+      else if (pathNorm.includes(q)) matchScore = 45;
+      else if (n.content.normalize('NFC').toLowerCase().includes(q)) matchScore = 25;
+
+      if (matchScore > 0) {
+        scored.push({ note: n, score: matchScore + sameFolderBonus });
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return b.note.updatedAt - a.note.updatedAt;
     });
-    return filtered.slice(0, 7);
-  }, [allNotes, note.id, wikiMenu.query]);
+
+    return {
+      wikiSuggestions: scored.slice(0, 12).map((s) => s.note),
+      wikiTotalMatches: scored.length,
+    };
+  }, [allNotes, note.filePath, note.id, wikiMenu.query]);
 
   const wikiOptions = useMemo(() => {
     const list = wikiSuggestions.map((n) => ({
@@ -557,23 +646,23 @@ export function NoteEditor({
   const renderSlashIcon = (icon: SlashCommandItem['icon']) => {
     switch (icon) {
       case 'h1':
-        return <Heading1 className="h-4 w-4 text-zinc-400" />;
+        return <Heading1 className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'h2':
-        return <Heading2 className="h-4 w-4 text-zinc-400" />;
+        return <Heading2 className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'h3':
-        return <Heading3 className="h-4 w-4 text-zinc-400" />;
+        return <Heading3 className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'todo':
-        return <CheckSquare className="h-4 w-4 text-emerald-400" />;
+        return <CheckSquare className="h-4 w-4 text-[var(--accent)]" />;
       case 'list':
-        return <List className="h-4 w-4 text-zinc-400" />;
+        return <List className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'quote':
-        return <Quote className="h-4 w-4 text-amber-400" />;
+        return <Quote className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'code':
-        return <Code className="h-4 w-4 text-sky-400" />;
+        return <Code className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'hr':
-        return <Minus className="h-4 w-4 text-zinc-400" />;
+        return <Minus className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'template':
-        return <Sparkles className="h-4 w-4 text-indigo-400" />;
+        return <LayoutTemplate className="h-4 w-4 text-[var(--accent)]" />;
     }
   };
 
@@ -629,8 +718,8 @@ export function NoteEditor({
           }
         }}
       />
-      {/* Notion-style quick action bar */}
-      <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-zinc-800/70 pb-2.5 text-xs text-zinc-400">
+      {/* Clean Canvas subtle quick action bar */}
+      <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--text-secondary)]">
         <button
           type="button"
           onClick={() => {
@@ -638,9 +727,9 @@ export function NoteEditor({
             const pos = editor.state.selection.from;
             setSlashMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
           }}
-          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 hover:border-zinc-700 hover:text-zinc-200"
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>블록 / 템플릿</span>
         </button>
         <button
@@ -649,8 +738,9 @@ export function NoteEditor({
             if (!editor) return;
             const pos = editor.state.selection.from;
             setWikiMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
+            window.setTimeout(() => wikiSearchInputRef.current?.focus(), 20);
           }}
-          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-indigo-300 hover:border-indigo-500/40 hover:bg-indigo-500/10"
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--accent)] transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)]"
         >
           <Link2 className="h-3.5 w-3.5" />
           <span>노트 연결 ([[)</span>
@@ -658,47 +748,55 @@ export function NoteEditor({
         <button
           type="button"
           onClick={() => editor?.chain().focus().toggleTaskList().run()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-900 hover:text-zinc-200"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
         >
-          <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
+          <CheckSquare className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>체크리스트</span>
         </button>
         <button
           type="button"
           onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-900 hover:text-zinc-200"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
         >
-          <Quote className="h-3.5 w-3.5 text-amber-400" />
+          <Quote className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>인용</span>
         </button>
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-900 hover:text-zinc-200"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           title="이미지 또는 PDF 첨부 (드래그 앤 드롭 가능)"
         >
-          <Paperclip className="h-3.5 w-3.5 text-sky-400" />
+          <Paperclip className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>이미지/PDF</span>
         </button>
         {attachNotice && (
-          <span className="ml-auto text-[11px] text-sky-300">{attachNotice}</span>
+          <span className="ml-auto rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+            {attachNotice}
+          </span>
         )}
       </div>
 
       <EditorContent editor={editor} />
 
-      {/* Notion-style Selection Floating Toolbar */}
+      {/* Clean Canvas Selection Floating Toolbar */}
       {selectionBar.visible && editor && (
         <div
-          style={{ top: selectionBar.top, left: selectionBar.left }}
-          className="fixed z-50 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-zinc-700 bg-zinc-900/95 p-1 shadow-xl backdrop-blur"
+          style={{
+            top: selectionBar.top,
+            left: selectionBar.left,
+            boxShadow: 'var(--shadow-popover)',
+          }}
+          className="fixed z-50 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1"
           onMouseDown={(e) => e.preventDefault()}
         >
           <button
             type="button"
             onClick={() => editor.chain().focus().toggleBold().run()}
-            className={`rounded p-1.5 hover:bg-zinc-800 ${
-              editor.isActive('bold') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            className={`rounded p-1.5 transition-colors hover:bg-[var(--bg-subtle)] ${
+              editor.isActive('bold')
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--text-secondary)]'
             }`}
             title="굵게"
           >
@@ -707,8 +805,10 @@ export function NoteEditor({
           <button
             type="button"
             onClick={() => editor.chain().focus().toggleItalic().run()}
-            className={`rounded p-1.5 hover:bg-zinc-800 ${
-              editor.isActive('italic') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            className={`rounded p-1.5 transition-colors hover:bg-[var(--bg-subtle)] ${
+              editor.isActive('italic')
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--text-secondary)]'
             }`}
             title="기울임"
           >
@@ -717,8 +817,10 @@ export function NoteEditor({
           <button
             type="button"
             onClick={() => editor.chain().focus().toggleStrike().run()}
-            className={`rounded p-1.5 hover:bg-zinc-800 ${
-              editor.isActive('strike') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            className={`rounded p-1.5 transition-colors hover:bg-[var(--bg-subtle)] ${
+              editor.isActive('strike')
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--text-secondary)]'
             }`}
             title="취소선"
           >
@@ -727,18 +829,20 @@ export function NoteEditor({
           <button
             type="button"
             onClick={() => editor.chain().focus().toggleCode().run()}
-            className={`rounded p-1.5 hover:bg-zinc-800 ${
-              editor.isActive('code') ? 'bg-zinc-800 text-indigo-300' : 'text-zinc-300'
+            className={`rounded p-1.5 transition-colors hover:bg-[var(--bg-subtle)] ${
+              editor.isActive('code')
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--text-secondary)]'
             }`}
             title="인라인 코드"
           >
             <Code className="h-3.5 w-3.5" />
           </button>
-          <div className="mx-1 h-4 w-px bg-zinc-700" />
+          <div className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
           <button
             type="button"
             onClick={convertSelectionToWikiLink}
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-indigo-300 hover:bg-indigo-500/20"
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
             title="선택한 텍스트를 [[위키링크]]로 연결"
           >
             <Link2 className="h-3.5 w-3.5" />
@@ -748,10 +852,13 @@ export function NoteEditor({
       )}
 
       {slashMenu.open && slashItems.length > 0 && (
-        <div className="fixed bottom-8 left-1/2 z-40 w-80 -translate-x-1/2 rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur">
-          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-zinc-500">
+        <div
+          style={{ boxShadow: 'var(--shadow-popover)' }}
+          className="fixed bottom-8 left-1/2 z-40 w-80 -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+        >
+          <div className="flex items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
             <span>블록 & 템플릿 삽입</span>
-            <span>↑↓ 이동 · Enter 선택</span>
+            <span className="font-mono text-[10px]">↑↓ · ↵</span>
           </div>
           <div className="max-h-64 overflow-y-auto">
             {slashItems.map((item, idx) => (
@@ -766,16 +873,20 @@ export function NoteEditor({
                   item.run();
                   setSlashMenu((prev) => ({ ...prev, open: false }));
                 }}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left ${
-                  idx === slashMenu.selectedIndex ? 'bg-indigo-500/20' : 'hover:bg-zinc-800'
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                  idx === slashMenu.selectedIndex
+                    ? 'bg-[var(--bg-active)]'
+                    : 'hover:bg-[var(--bg-subtle)]'
                 }`}
               >
-                {renderSlashIcon(item.icon)}
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+                  {renderSlashIcon(item.icon)}
+                </span>
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-medium text-zinc-100">
+                  <div className="truncate text-xs font-medium text-[var(--text-primary)]">
                     {item.label}
                   </div>
-                  <div className="truncate text-[11px] text-zinc-400">
+                  <div className="truncate text-[11px] text-[var(--text-muted)]">
                     {item.description}
                   </div>
                 </div>
@@ -786,12 +897,75 @@ export function NoteEditor({
       )}
 
       {wikiMenu.open && (
-        <div className="fixed bottom-8 left-1/2 z-40 w-80 -translate-x-1/2 rounded-xl border border-indigo-500/40 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur">
-          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-indigo-300">
-            <span>[[ 위키링크 연결</span>
-            <span className="text-zinc-500">↑↓ · Enter</span>
+        <div
+          style={{ boxShadow: 'var(--shadow-popover)' }}
+          className="fixed bottom-8 left-1/2 z-40 w-96 max-w-[92vw] -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2"
+        >
+          <div className="mb-1.5 flex items-center justify-between px-1.5 text-[11px] font-medium text-[var(--accent)]">
+            <span>
+              [[ 위키링크 연결 · {wikiTotalMatches}건
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[10px] text-[var(--text-muted)]">↑↓ · ↵ · ESC</span>
+              <button
+                type="button"
+                onClick={() => setWikiMenu((prev) => ({ ...prev, open: false }))}
+                className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
           </div>
-          <div className="max-h-56 overflow-y-auto">
+
+          {/* Built-in Search Input for 1,000+ notes */}
+          <div className="mb-1.5 flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
+            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            <input
+              ref={wikiSearchInputRef}
+              value={wikiMenu.query}
+              onChange={(e) =>
+                setWikiMenu((prev) => ({
+                  ...prev,
+                  query: e.target.value,
+                  selectedIndex: 0,
+                }))
+              }
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setWikiMenu((prev) => ({
+                    ...prev,
+                    selectedIndex:
+                      wikiOptions.length > 0
+                        ? (prev.selectedIndex + 1) % wikiOptions.length
+                        : 0,
+                  }));
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setWikiMenu((prev) => ({
+                    ...prev,
+                    selectedIndex:
+                      wikiOptions.length > 0
+                        ? (prev.selectedIndex - 1 + wikiOptions.length) % wikiOptions.length
+                        : 0,
+                  }));
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const picked = wikiOptions[wikiMenu.selectedIndex] ?? wikiOptions[0];
+                  if (picked) insertSelectedWikiLink(picked.title);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setWikiMenu((prev) => ({ ...prev, open: false }));
+                  editor?.commands.focus();
+                }
+              }}
+              placeholder="제목, 폴더명, 본문 키워드로 검색..."
+              className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+            />
+          </div>
+
+          <div className="max-h-60 overflow-y-auto">
             {wikiOptions.map((opt, idx) => (
               <button
                 key={opt.key}
@@ -803,20 +977,24 @@ export function NoteEditor({
                   e.preventDefault();
                   insertSelectedWikiLink(opt.title);
                 }}
-                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left ${
-                  idx === wikiMenu.selectedIndex ? 'bg-indigo-500/25' : 'hover:bg-zinc-800'
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                  idx === wikiMenu.selectedIndex
+                    ? 'bg-[var(--accent-soft)]'
+                    : 'hover:bg-[var(--bg-subtle)]'
                 }`}
               >
                 <FileText
                   className={`h-3.5 w-3.5 shrink-0 ${
-                    opt.isNew ? 'text-emerald-400' : 'text-indigo-400'
+                    opt.isNew ? 'text-emerald-600' : 'text-[var(--accent)]'
                   }`}
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-medium text-zinc-100">
+                  <div className="truncate text-xs font-medium text-[var(--text-primary)]">
                     {opt.isNew ? `+ 새 링크: [[${opt.title}]]` : opt.title}
                   </div>
-                  <div className="truncate text-[11px] text-zinc-500">{opt.subtitle}</div>
+                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                    {opt.subtitle}
+                  </div>
                 </div>
               </button>
             ))}

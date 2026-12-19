@@ -6,20 +6,32 @@ import {
 } from "./attachments";
 import {
   extractBearerToken,
+  signToken,
   signWsTicket,
   verifyToken,
   verifyWsTicket,
 } from "./auth";
 import {
+  addGroupMember,
   createFolder,
+  createGroup,
+  createInviteLink,
+  ensureFolder,
+  ensureSpace,
   folderBelongsToSpace,
+  getInviteLink,
   getPublishedPage,
   getSpaceRole,
+  listFolderGroupPermissions,
   listFolders,
+  listGroups,
   registerDocument,
+  resolveFolderId,
+  setFolderGroupPermission,
   upsertPublishedPage,
+  upsertSpaceMember,
 } from "./db";
-import { canRead, canWrite, type Role } from "./permissions";
+import { canRead, canWrite, isRole, type Role } from "./permissions";
 import { YjsRoom } from "./yjsRoom";
 
 export { YjsRoom };
@@ -77,6 +89,15 @@ export async function handleRequest(
     return handlePublicPage(env, segments[1]);
   }
 
+  if (
+    segments.length === 2 &&
+    segments[0] === "auth" &&
+    segments[1] === "quick-login" &&
+    request.method === "POST"
+  ) {
+    return handleQuickLogin(request, env);
+  }
+
   const isWsUpgrade =
     request.headers.get("Upgrade")?.toLowerCase() === "websocket";
   const isDocWsRoute =
@@ -85,6 +106,11 @@ export async function handleRequest(
     segments[2] === "folders" &&
     segments[4] === "documents" &&
     segments[6] === "ws";
+  const isManifestWsRoute =
+    segments[0] === "spaces" &&
+    segments.length === 4 &&
+    segments[2] === "manifest" &&
+    segments[3] === "ws";
 
   // Issue 06 Fix: Reject long-lived Bearer tokens in URL query strings.
   // WebSocket upgrades authenticate via Authorization header OR a short-lived
@@ -98,14 +124,21 @@ export async function handleRequest(
     if (verified) {
       authSub = verified.sub;
     }
-  } else if (isWsUpgrade && isDocWsRoute) {
+  } else if (isWsUpgrade && (isDocWsRoute || isManifestWsRoute)) {
     const ticket = url.searchParams.get("ticket")?.trim() || null;
     if (ticket) {
-      const verifiedTicket = await verifyWsTicket(ticket, env.AUTH_SECRET, {
-        spaceId: segments[1],
-        folderId: segments[3],
-        docId: segments[5],
-      });
+      const expected = isManifestWsRoute
+        ? {
+            spaceId: segments[1],
+            folderId: "__manifest__",
+            docId: "__manifest__",
+          }
+        : {
+            spaceId: segments[1],
+            folderId: segments[3],
+            docId: segments[5],
+          };
+      const verifiedTicket = await verifyWsTicket(ticket, env.AUTH_SECRET, expected);
       if (verifiedTicket) {
         authSub = verifiedTicket.sub;
         ticketRole = verifiedTicket.role;
@@ -117,6 +150,15 @@ export async function handleRequest(
     return json({ error: "unauthorized" }, 401, {
       "www-authenticate": "Bearer",
     });
+  }
+
+  if (
+    segments.length === 3 &&
+    segments[0] === "invites" &&
+    segments[2] === "join" &&
+    request.method === "POST"
+  ) {
+    return handleJoinInvite(env, segments[1], authSub);
   }
 
   if (segments[0] !== "spaces" || segments.length < 3) {
@@ -139,12 +181,32 @@ export async function handleRequest(
     return handleFolders(request, env, spaceId, effectiveRole);
   }
 
+  if (rest.length === 1 && rest[0] === "groups") {
+    return handleGroups(request, env, spaceId, effectiveRole);
+  }
+
+  if (rest.length === 1 && rest[0] === "invites") {
+    return handleCreateInvite(request, env, spaceId, effectiveRole, authSub);
+  }
+
+  if (rest.length === 3 && rest[0] === "folders" && rest[2] === "permissions") {
+    return handleFolderPermissions(request, env, spaceId, rest[1], effectiveRole);
+  }
+
   if (rest.length === 1 && rest[0] === "publish") {
     return handlePublish(request, env, spaceId, effectiveRole, authSub);
   }
 
   if (rest[0] === "attachments") {
     return handleAttachments(request, env, spaceId, rest, effectiveRole, authSub, url);
+  }
+
+  if (rest.length === 2 && rest[0] === "manifest" && rest[1] === "ws-ticket") {
+    return handleIssueManifestWsTicket(request, env, spaceId, effectiveRole, authSub);
+  }
+
+  if (rest.length === 2 && rest[0] === "manifest" && rest[1] === "ws") {
+    return handleManifestWebSocket(request, env, spaceId, effectiveRole, authSub);
   }
 
   if (
@@ -182,6 +244,71 @@ export async function handleRequest(
   }
 
   return json({ error: "not found" }, 404);
+}
+
+async function handleIssueManifestWsTicket(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  role: Role,
+  userId: string,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return json({ error: "method not allowed" }, 405);
+  }
+  const { ticket, payload } = await signWsTicket(
+    {
+      sub: userId,
+      spaceId,
+      folderId: "__manifest__",
+      docId: "__manifest__",
+      role,
+    },
+    env.AUTH_SECRET,
+  );
+  return json(
+    {
+      ticket,
+      expiresAt: payload.exp * 1000,
+      role: payload.role,
+    },
+    200,
+    { "cache-control": "no-store" },
+  );
+}
+
+async function handleManifestWebSocket(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  role: Role,
+  userId: string,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return json({ error: "method not allowed" }, 405);
+  }
+  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return json({ error: "expected websocket upgrade" }, 426);
+  }
+  const writable = canWrite(role);
+  const roomId = env.YJS_ROOM.idFromName(`${spaceId}:__manifest__`);
+  const stub = env.YJS_ROOM.get(roomId);
+
+  const doUrl = new URL("https://yjs-room.internal/connect");
+  doUrl.searchParams.set("spaceId", spaceId);
+  doUrl.searchParams.set("folderId", "__manifest__");
+  doUrl.searchParams.set("docId", "__manifest__");
+
+  const headers = new Headers();
+  headers.set("Upgrade", "websocket");
+  headers.set("x-user-id", userId);
+  headers.set("x-role", role);
+  headers.set("x-can-write", writable ? "1" : "0");
+  headers.set("x-space-id", spaceId);
+  headers.set("x-folder-id", "__manifest__");
+  headers.set("x-doc-id", "__manifest__");
+
+  return stub.fetch(new Request(doUrl.toString(), { method: "GET", headers }));
 }
 
 async function handleIssueWsTicket(
@@ -376,13 +503,14 @@ async function handleDocumentWebSocket(
   if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
     return json({ error: "expected websocket upgrade" }, 426);
   }
-  if (!(await folderBelongsToSpace(env.DB, spaceId, folderId))) {
+  const resolvedFolderId = await resolveFolderId(env.DB, spaceId, folderId);
+  if (!resolvedFolderId) {
     return json({ error: "folder not found in space" }, 404);
   }
 
   const writable = canWrite(role);
   if (writable) {
-    await registerDocument(env.DB, spaceId, folderId, docId, Date.now());
+    await registerDocument(env.DB, spaceId, resolvedFolderId, docId, Date.now());
   }
 
   const roomId = env.YJS_ROOM.idFromName(`${spaceId}:${docId}`);
@@ -407,9 +535,28 @@ async function handleDocumentWebSocket(
   );
 }
 
+function withCors(response: Response, request: Request): Response {
+  if (response.status === 101) return response;
+  const origin = request.headers.get("Origin") || "*";
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  headers.set("Vary", "Origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return withCors(new Response(null, { status: 204 }), request);
+    }
+    const res = await handleRequest(request, env);
+    return withCors(res, request);
   },
 };
 
@@ -520,11 +667,11 @@ async function handlePublicPage(env: Env, rawSlug: string): Promise<Response> {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(page.title)} · LinkNote</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #09090b; color: #e4e4e7; margin: 0; padding: 2.5rem 1.25rem; line-height: 1.7; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; background: #ffffff; color: #191919; margin: 0; padding: 2.5rem 1.25rem; line-height: 1.75; }
     main { max-width: 720px; margin: 0 auto; }
-    h1, h2, h3 { color: #fafafa; }
-    blockquote { border-left: 3px solid #6366f1; margin: 1rem 0; padding-left: 1rem; color: #a1a1aa; }
-    .meta { font-size: 0.8rem; color: #71717a; margin-bottom: 2rem; border-bottom: 1px solid #27272a; padding-bottom: 0.75rem; }
+    h1, h2, h3 { color: #191919; letter-spacing: -0.02em; }
+    blockquote { border-left: 3px solid #2383e2; margin: 1rem 0; padding-left: 1rem; color: #5f5e5b; }
+    .meta { font-size: 0.8rem; color: #8f8e8a; margin-bottom: 2rem; border-bottom: 1px solid #eaeae6; padding-bottom: 0.75rem; }
   </style>
 </head>
 <body>
@@ -543,4 +690,176 @@ async function handlePublicPage(env: Env, rawSlug: string): Promise<Response> {
       "cache-control": "public, max-age=60",
     },
   });
+}
+
+async function handleQuickLogin(request: Request, env: Env): Promise<Response> {
+  let body: { email?: unknown; displayName?: unknown };
+  try {
+    body = (await request.json()) as { email?: unknown; displayName?: unknown };
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!email || !email.includes("@")) {
+    return json({ error: "valid email required" }, 400);
+  }
+  const emailHash = (await sha256Hex(new TextEncoder().encode(email))).slice(0, 12);
+  const userId = `user-${emailHash}`;
+  const personalSpaceId = `personal-${emailHash}`;
+
+  const nowMs = Date.now();
+  await ensureSpace(env.DB, personalSpaceId, `${email} 개인 공간`, nowMs);
+  await upsertSpaceMember(env.DB, personalSpaceId, userId, "admin");
+  await ensureSpace(env.DB, "team-space", "팀 공유 공간", nowMs);
+  await upsertSpaceMember(env.DB, "team-space", userId, "admin");
+
+  for (const folderName of ["root", "회의록", "계획", "프로젝트", "자료", "Inbox"]) {
+    await ensureFolder(env.DB, personalSpaceId, folderName, folderName, nowMs);
+    await ensureFolder(env.DB, "team-space", folderName, folderName, nowMs);
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const token = await signToken(
+    { sub: userId, iat: nowSec, exp: nowSec + 60 * 60 * 24 * 90 },
+    env.AUTH_SECRET,
+  );
+
+  return json({
+    userId,
+    email,
+    displayName:
+      typeof body.displayName === "string" && body.displayName.trim()
+        ? body.displayName.trim()
+        : email.split("@")[0],
+    personalSpaceId,
+    token,
+  });
+}
+
+async function handleGroups(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  role: Role,
+): Promise<Response> {
+  if (request.method === "GET") {
+    const groups = await listGroups(env.DB, spaceId);
+    return json({ groups });
+  }
+  if (request.method === "POST") {
+    if (!canWrite(role)) {
+      return json({ error: "forbidden" }, 403);
+    }
+    let body: { name?: unknown };
+    try {
+      body = (await request.json()) as { name?: unknown };
+    } catch {
+      return json({ error: "invalid json" }, 400);
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) return json({ error: "group name required" }, 400);
+    const id = `grp-${crypto.randomUUID().slice(0, 8)}`;
+    await createGroup(env.DB, id, spaceId, name, Date.now());
+    return json({ group: { id, space_id: spaceId, name } }, 201);
+  }
+  return json({ error: "method not allowed" }, 405);
+}
+
+async function handleCreateInvite(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  role: Role,
+  userId: string,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return json({ error: "method not allowed" }, 405);
+  }
+  if (!canWrite(role)) {
+    return json({ error: "forbidden" }, 403);
+  }
+  let body: { role?: unknown; groupId?: unknown; ttlDays?: unknown };
+  try {
+    body = (await request.json()) as { role?: unknown; groupId?: unknown; ttlDays?: unknown };
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  const inviteRole: Role =
+    typeof body.role === "string" && isRole(body.role) ? body.role : "reader";
+  const groupId =
+    typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+  const ttlDays =
+    typeof body.ttlDays === "number" && body.ttlDays > 0 && body.ttlDays <= 365
+      ? body.ttlDays
+      : 14;
+  const now = Date.now();
+  const code = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+
+  await createInviteLink(env.DB, {
+    code,
+    space_id: spaceId,
+    group_id: groupId,
+    role: inviteRole,
+    created_by: userId,
+    expires_at: now + ttlDays * 86_400_000,
+    created_at: now,
+  });
+
+  return json({ code, spaceId, groupId, role: inviteRole }, 201);
+}
+
+async function handleJoinInvite(
+  env: Env,
+  code: string,
+  userId: string,
+): Promise<Response> {
+  const invite = await getInviteLink(env.DB, code);
+  if (!invite) {
+    return json({ error: "invite not found" }, 404);
+  }
+  if (invite.expires_at && invite.expires_at < Date.now()) {
+    return json({ error: "invite expired" }, 410);
+  }
+  await upsertSpaceMember(env.DB, invite.space_id, userId, invite.role);
+  if (invite.group_id) {
+    await addGroupMember(env.DB, invite.group_id, userId);
+  }
+  return json({
+    joined: true,
+    spaceId: invite.space_id,
+    groupId: invite.group_id,
+    role: invite.role,
+  });
+}
+
+async function handleFolderPermissions(
+  request: Request,
+  env: Env,
+  spaceId: string,
+  folderId: string,
+  role: Role,
+): Promise<Response> {
+  if (request.method === "GET") {
+    const permissions = await listFolderGroupPermissions(env.DB, spaceId, folderId);
+    return json({ permissions });
+  }
+  if (request.method === "PUT") {
+    if (!canWrite(role)) {
+      return json({ error: "forbidden" }, 403);
+    }
+    let body: { groupId?: unknown; role?: unknown };
+    try {
+      body = (await request.json()) as { groupId?: unknown; role?: unknown };
+    } catch {
+      return json({ error: "invalid json" }, 400);
+    }
+    const groupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
+    const nextRole = body.role === "none" ? "none" : typeof body.role === "string" && isRole(body.role) ? body.role : null;
+    if (!groupId || !nextRole) {
+      return json({ error: "groupId and valid role required" }, 400);
+    }
+    await setFolderGroupPermission(env.DB, spaceId, folderId, groupId, nextRole);
+    return json({ ok: true, groupId, role: nextRole });
+  }
+  return json({ error: "method not allowed" }, 405);
 }

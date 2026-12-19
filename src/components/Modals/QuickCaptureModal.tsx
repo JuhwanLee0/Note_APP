@@ -45,22 +45,27 @@ export function QuickCaptureModal({ open, onClose, onCapture }: QuickCaptureModa
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-24 backdrop-blur-xs"
+      style={{ backgroundColor: 'var(--scrim)' }}
+      className="fixed inset-0 z-50 flex items-start justify-center pt-24"
       onMouseDown={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-xl border border-zinc-700/80 bg-zinc-900 p-4 shadow-2xl"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
+        className="w-full max-w-lg rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-            <Zap className="h-4 w-4" />
-            <span>빠른 메모 (Cmd+Shift+N → Inbox/)</span>
+        <div className="mb-3.5 flex items-center justify-between">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+            <Zap className="h-4 w-4 text-[var(--accent)]" />
+            <span>빠른 메모</span>
+            <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-normal text-[var(--text-muted)]">
+              Inbox/
+            </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -70,7 +75,7 @@ export function QuickCaptureModal({ open, onClose, onCapture }: QuickCaptureModa
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           placeholder="제목 (비워두면 날짜/시간으로 자동 생성)"
-          className="mb-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500 focus:outline-none"
+          className="mb-2.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
         />
 
         <textarea
@@ -86,32 +91,35 @@ export function QuickCaptureModal({ open, onClose, onCapture }: QuickCaptureModa
             }
           }}
           rows={5}
-          placeholder="생각이나 기도제목, 회의 메모를 1초 만에 적으세요... (Cmd+Enter 저장)"
-          className="mb-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500 focus:outline-none"
+          placeholder="생각이나 회의 메모, 아이디어를 바로 적으세요... (⌘↵ 저장)"
+          className="mb-2.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
         />
 
         <input
           value={tagsRaw}
           onChange={(e) => setTagsRaw(e.target.value)}
-          placeholder="태그 (쉼표 구분, 예: 기도, 아이디어)"
-          className="mb-3 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 focus:border-amber-500 focus:outline-none"
+          placeholder="태그 (쉼표 구분, 예: 업무, 아이디어)"
+          className="mb-4 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
         />
 
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
-          >
-            취소
-          </button>
-          <button
-            type="button"
-            onClick={() => void submit()}
-            className="rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
-          >
-            Inbox에 저장
-          </button>
+        <div className="flex items-center justify-between">
+          <span className="font-mono text-[11px] text-[var(--text-muted)]">⌘↵ 저장 · ESC 취소</span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            >
+              취소
+            </button>
+            <button
+              type="button"
+              onClick={() => void submit()}
+              className="rounded-lg bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+            >
+              Inbox에 저장
+            </button>
+          </div>
         </div>
       </div>
     </div>

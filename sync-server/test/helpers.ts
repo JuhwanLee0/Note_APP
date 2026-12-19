@@ -76,9 +76,22 @@ export class FakeD1 {
       const role = this.members.get(`${String(args[0])}\u0000${String(args[1])}`);
       return role === undefined ? null : { role };
     }
-    if (sql.startsWith("SELECT id FROM folders WHERE id = ? AND space_id = ?")) {
-      const folder = this.folders.get(String(args[0]));
-      return folder && folder.space_id === args[1] ? { id: folder.id } : null;
+    if (
+      sql.startsWith("SELECT id FROM folders WHERE id = ? AND space_id = ?") ||
+      sql.startsWith("SELECT id FROM folders WHERE (id = ? OR path = ?) AND space_id = ?")
+    ) {
+      const isOrPath = sql.includes("OR path = ?");
+      const idOrPath = String(args[0]);
+      const spaceId = isOrPath ? String(args[2]) : String(args[1]);
+      for (const folder of this.folders.values()) {
+        if (
+          folder.space_id === spaceId &&
+          (folder.id === idOrPath || (isOrPath && folder.path === idOrPath))
+        ) {
+          return { id: folder.id };
+        }
+      }
+      return null;
     }
     if (sql.startsWith("SELECT slug, space_id, doc_id, title, markdown, published_by, published_at FROM published_pages WHERE slug = ?")) {
       return this.publishedPages.get(String(args[0])) ?? null;

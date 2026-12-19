@@ -17,3 +17,13 @@ src-tauri/gen/
 .DS_Store
 .vscode/
 .idea/
+
+# BLA build hardening
+.blarc
+.bla-hardened/
+.bla-manifest.json
+
+# Local sync-server dev secrets & wrangler state
+sync-server/.dev.vars
+sync-server/.wrangler/
+

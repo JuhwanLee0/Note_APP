@@ -8,6 +8,10 @@ export interface FolderSyncConfig {
   spaceId: string | null;
   folderId?: string | null;
   role?: 'reader' | 'editor' | 'admin';
+  /** True when the user explicitly opted this folder out of auto-sync ("이 기기에만 보관"). */
+  excluded?: boolean;
+  /** Non-null when excluded via an ancestor folder (computed at lookup time). */
+  excludedByAncestor?: string | null;
   updatedAt: number;
 }
 

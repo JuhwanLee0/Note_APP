@@ -17,10 +17,22 @@ interface TableViewProps {
   onCreateInFolder: () => void;
 }
 
-const STATUS_BADGE: Record<NoteStatus, string> = {
-  대기: 'bg-zinc-800 text-zinc-300 border-zinc-700',
-  진행중: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-  완료: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+const STATUS_STYLE: Record<NoteStatus, React.CSSProperties> = {
+  대기: {
+    backgroundColor: 'var(--status-wait-bg)',
+    color: 'var(--status-wait-fg)',
+    borderColor: 'var(--status-wait-border)',
+  },
+  진행중: {
+    backgroundColor: 'var(--status-prog-bg)',
+    color: 'var(--status-prog-fg)',
+    borderColor: 'var(--status-prog-border)',
+  },
+  완료: {
+    backgroundColor: 'var(--status-done-bg)',
+    color: 'var(--status-done-fg)',
+    borderColor: 'var(--status-done-border)',
+  },
 };
 
 function AssigneeCell({
@@ -44,7 +56,12 @@ function AssigneeCell({
   };
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex items-center gap-1.5">
+      {draft.trim() && (
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[10px] font-semibold text-[var(--accent)]">
+          {draft.trim().slice(0, 1)}
+        </span>
+      )}
       <input
         type="text"
         value={draft}
@@ -56,7 +73,7 @@ function AssigneeCell({
             e.currentTarget.blur();
           }
         }}
-        className="w-28 rounded border border-transparent bg-transparent px-2 py-1 text-xs text-zinc-200 placeholder-zinc-600 hover:border-zinc-800 focus:border-indigo-500 focus:bg-zinc-900 focus:outline-none"
+        className="w-24 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] hover:border-[var(--border-hairline)] focus:border-[var(--accent)] focus:bg-[var(--bg-subtle)] focus:outline-none"
       />
       {value && (
         <button
@@ -65,7 +82,7 @@ function AssigneeCell({
             setDraft('');
             onCommit(null);
           }}
-          className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+          className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           title="담당자 삭제"
         >
           <X className="h-3 w-3" />
@@ -83,52 +100,60 @@ export function TableView({
   onCreateInFolder,
 }: TableViewProps) {
   return (
-    <div className="flex-1 overflow-auto p-6">
-      <div className="mb-4 flex items-center justify-between">
+    <div className="flex-1 overflow-auto bg-[var(--bg-canvas)] px-8 py-6">
+      <div className="mb-5 flex items-center justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-zinc-100">
-            표 뷰 (데이터베이스) · {selectedFolder ? selectedFolder : '전체 폴더'}
-          </h2>
-          <p className="text-xs text-zinc-400">
-            별도 DB 설계 없이 `.md` 파일의 속성을 SQLite 캐시에서 0ms로 조회·수정합니다.
+          <div className="flex items-center gap-2">
+            <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
+              {selectedFolder ? selectedFolder : '전체 노트'}
+            </h2>
+            <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              {records.length}
+            </span>
+          </div>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+            `.md` 파일의 속성을 SQLite 캐시에서 즉시 조회하고 편집합니다.
           </p>
         </div>
         <button
           type="button"
           onClick={onCreateInFolder}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>새 항목</span>
         </button>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40">
+      <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
         <table className="w-full border-collapse text-left text-xs">
           <thead>
-            <tr className="border-b border-zinc-800 bg-zinc-900/80 text-zinc-400">
-              <th className="px-4 py-2.5 font-medium">제목</th>
-              <th className="px-3 py-2.5 font-medium">폴더</th>
-              <th className="px-3 py-2.5 font-medium">상태</th>
-              <th className="px-3 py-2.5 font-medium">기한</th>
-              <th className="px-3 py-2.5 font-medium">담당자</th>
-              <th className="px-3 py-2.5 font-medium">태그</th>
+            <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] text-[11px] font-semibold text-[var(--text-muted)]">
+              <th className="px-4 py-2.5">제목</th>
+              <th className="px-3 py-2.5">폴더</th>
+              <th className="px-3 py-2.5">상태</th>
+              <th className="px-3 py-2.5">마감일</th>
+              <th className="px-3 py-2.5">담당자</th>
+              <th className="px-3 py-2.5">태그</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-zinc-800/60">
+          <tbody className="divide-y divide-[var(--border-hairline)]">
             {records.map((rec) => (
-              <tr key={rec.noteId} className="hover:bg-zinc-900/70">
+              <tr
+                key={rec.noteId}
+                className="transition-colors hover:bg-[var(--bg-sidebar)]"
+              >
                 <td className="px-4 py-2.5">
                   <button
                     type="button"
                     onClick={() => onSelectNote(rec.noteId)}
-                    className="inline-flex items-center gap-2 font-medium text-zinc-100 hover:text-indigo-300"
+                    className="inline-flex items-center gap-2 font-medium text-[var(--text-primary)] hover:text-[var(--accent)]"
                   >
-                    <FileText className="h-3.5 w-3.5 text-indigo-400" />
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                     <span>{rec.title}</span>
                   </button>
                 </td>
-                <td className="px-3 py-2.5 text-zinc-400">
+                <td className="px-3 py-2.5 text-[var(--text-secondary)]">
                   {rec.folderPath || '(루트)'}
                 </td>
                 <td className="px-3 py-2.5">
@@ -139,12 +164,11 @@ export function TableView({
                         status: e.target.value as NoteStatus,
                       })
                     }
-                    className={`rounded-md border px-2 py-1 text-xs focus:outline-none ${
-                      STATUS_BADGE[rec.status]
-                    }`}
+                    style={STATUS_STYLE[rec.status]}
+                    className="cursor-pointer rounded-md border px-2 py-0.5 text-xs font-medium focus:outline-none"
                   >
                     {NOTE_STATUSES.map((s) => (
-                      <option key={s} value={s} className="bg-zinc-900 text-zinc-100">
+                      <option key={s} value={s}>
                         {s}
                       </option>
                     ))}
@@ -160,13 +184,13 @@ export function TableView({
                           dueDate: e.target.value || null,
                         })
                       }
-                      className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                      className="rounded-md border border-transparent bg-transparent px-1.5 py-1 text-xs text-[var(--text-primary)] hover:border-[var(--border-hairline)] focus:border-[var(--accent)] focus:bg-[var(--bg-subtle)] focus:outline-none"
                     />
                     {rec.dueDate && (
                       <button
                         type="button"
                         onClick={() => onUpdateMetadata(rec.noteId, { dueDate: null })}
-                        className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                         title="기한 삭제"
                       >
                         <X className="h-3 w-3" />
@@ -185,7 +209,7 @@ export function TableView({
                     {rec.tags.map((tag) => (
                       <span
                         key={tag}
-                        className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] text-indigo-300"
+                        className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
                       >
                         #{tag}
                       </span>

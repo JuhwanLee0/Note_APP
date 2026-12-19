@@ -50,7 +50,7 @@ export const WikiLinkExtension = Node.create<WikiLinkOptions>({
       mergeAttributes(HTMLAttributes, {
         'data-wiki-link': 'true',
         class:
-          'inline-flex items-center rounded bg-indigo-500/15 px-1.5 py-0.5 text-sm font-medium text-indigo-300 underline decoration-indigo-400/50 underline-offset-2 cursor-pointer hover:bg-indigo-500/25 transition-colors',
+          'inline-flex items-center rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[0.94em] font-medium text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 cursor-pointer hover:bg-[var(--accent-soft-hover)] transition-colors',
       }),
       `[[${label}]]`,
     ];

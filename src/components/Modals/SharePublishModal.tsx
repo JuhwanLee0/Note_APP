@@ -10,7 +10,15 @@ interface SharePublishModalProps {
 }
 
 export function SharePublishModal({ open, note, onClose }: SharePublishModalProps) {
-  const { serverUrl, authToken, defaultSpaceId } = useFolderSyncStore();
+  const {
+    serverUrl,
+    authToken,
+    defaultSpaceId,
+    personalSpaceId,
+    userEmail,
+    userName,
+    quickLogin,
+  } = useFolderSyncStore();
   const [slug, setSlug] = useState('');
   const [publishedUrl, setPublishedUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -21,27 +29,30 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
 
   const publishToWorker = async () => {
     setError(null);
+    const targetSpace = personalSpaceId || defaultSpaceId;
     const chosenSlug =
-      slug.trim() || `${defaultSpaceId}-${note.id}`.replace(/[^a-zA-Z0-9_-]/g, '-');
-
-    if (!authToken.trim()) {
-      const localPreview = `${serverUrl.replace(/\/+$/, '')}/p/${chosenSlug}`;
-      setPublishedUrl(localPreview);
-      setError(
-        '인증 토큰이 비어 있어 로컬 미리보기 URL만 생성했습니다. 실제 게시하려면 동기화 설정에서 토큰을 입력해 주세요.'
-      );
-      return;
-    }
+      slug.trim() || `${targetSpace}-${note.id}`.replace(/[^a-zA-Z0-9_-]/g, '-');
 
     setPublishing(true);
     try {
+      let token = authToken.trim();
+      if (!token && userEmail) {
+        await quickLogin(userEmail, userName);
+        token = useFolderSyncStore.getState().authToken.trim();
+      }
+
+      if (!token) {
+        setError('먼저 좌측 하단의 "로그인 · 그룹 초대"에서 이메일로 로그인해 주세요.');
+        return;
+      }
+
       const base = serverUrl.trim().replace(/\/+$/, '');
       const res = await fetch(
-        `${base}/spaces/${encodeURIComponent(defaultSpaceId)}/publish`,
+        `${base}/spaces/${encodeURIComponent(targetSpace)}/publish`,
         {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -71,56 +82,72 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      style={{ backgroundColor: 'var(--scrim)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={onClose}
     >
       <div
-        className="w-full max-w-md rounded-xl border border-zinc-700/80 bg-zinc-900 p-5 shadow-2xl"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
+        className="w-full max-w-md rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Share2 className="h-4 w-4 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-zinc-100">
+            <Share2 className="h-4 w-4 text-[var(--accent)]" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               읽기 전용 웹 공유 · {note.title}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <p className="mb-3 text-xs text-zinc-400">
-          앱 설치 없이 외부 멤버나 성도들이 브라우저에서 바로 열람할 수 있는 읽기 전용 웹 페이지를 Cloudflare Workers에 발행합니다.
+        <p className="mb-3.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+          앱 설치 없이 외부 사람들도 브라우저에서 바로 열람할 수 있는 읽기 전용 웹 페이지를 발행합니다.
         </p>
 
-        <label className="mb-3 block text-xs">
-          <span className="text-zinc-400">페이지 슬러그 (영문/숫자/-/_)</span>
+        <label className="mb-3.5 block text-xs">
+          <span className="text-[var(--text-secondary)]">페이지 슬러그 (영문/숫자/-/_)</span>
           <input
             value={slug}
             onChange={(e) => setSlug(e.target.value)}
             placeholder={`${defaultSpaceId}-${note.id}`}
-            className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
+            className="mt-1.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />
         </label>
 
         {error && (
-          <div className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+          <div
+            style={{
+              backgroundColor: 'var(--warning-bg)',
+              color: 'var(--warning-fg)',
+              borderColor: 'var(--warning-border)',
+            }}
+            className="mb-3 rounded-lg border p-2.5 text-xs"
+          >
             {error}
           </div>
         )}
 
         {publishedUrl && (
-          <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-            <span className="truncate">{publishedUrl}</span>
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--text-primary)]">
+            <a
+              href={publishedUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="truncate font-mono text-[11px] text-[var(--accent)] underline underline-offset-2 hover:opacity-80"
+            >
+              {publishedUrl}
+            </a>
             <button
               type="button"
               onClick={() => void copyLink()}
-              className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 hover:bg-emerald-500/30"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft-hover)]"
             >
               {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
               <span>{copied ? '복사됨' : '복사'}</span>
@@ -132,7 +159,7 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+            className="rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
             닫기
           </button>
@@ -140,7 +167,7 @@ export function SharePublishModal({ open, note, onClose }: SharePublishModalProp
             type="button"
             disabled={publishing}
             onClick={() => void publishToWorker()}
-            className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            className="rounded-lg bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             {publishing ? '게시 중...' : '웹 페이지 발행'}
           </button>

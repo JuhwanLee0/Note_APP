@@ -226,6 +226,10 @@ export class YjsNoteSession {
     return this.readOnly;
   }
 
+  get isConnected(): boolean {
+    return this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  }
+
   setReadOnly(readOnly: boolean): void {
     this.readOnly = readOnly;
   }

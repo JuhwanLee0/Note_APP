@@ -1,4 +1,12 @@
 import { open } from '@tauri-apps/plugin-dialog';
+import {
+  deleteMarkdownFromActiveBrowserDir,
+  isFileSystemAccessSupported,
+  pickBrowserDirectory,
+  readAllMarkdownFromActiveBrowserDir,
+  setActiveBrowserDirPath,
+  writeMarkdownToActiveBrowserDir,
+} from './browserFsVault';
 import { ipc } from './ipc';
 import {
   applyFrontmatterProps,
@@ -133,91 +141,91 @@ function createSeedStoredNotes(): StoredDemoNote[] {
   const docs: Array<{ id: string; filePath: string; title: string; rawContent: string }> = [
     {
       id: 'note-1',
-      filePath: '회의록/선교회 주간 회의록.md',
-      title: '선교회 주간 회의록',
+      filePath: '회의록/주간 팀 회의록.md',
+      title: '주간 팀 회의록',
       rawContent: `---
 linknote_id: "11111111-1111-4111-8111-000000000001"
 status: "진행중"
 due_date: "${fmt(2)}"
-assignee: "김간사"
-tags: ["회의", "선교"]
+assignee: "김리더"
+tags: ["회의", "팀"]
 ---
-# 선교회 주간 회의록
+# 주간 팀 회의록
 
 - **일시**: ${fmt(0)} 10:00
-- **참석자**: 사역팀 전체
+- **참석자**: 프로젝트 팀 전체
 
-## 이번 주 핵심 나눔
-이번 주 [[2026 기도제목]]을 중심으로 각 팀별 사역 일정을 조율했습니다.
-특히 [[전도팀 사역 계획]]에서 요청한 소책자 인쇄 건은 이번 주 금요일까지 확정하기로 했습니다.
+## 이번 주 핵심 논의
+이번 주 [[2026 프로젝트 목표]]를 기준으로 팀별 일정을 조율했습니다.
+특히 [[신규 런칭 계획]]에서 요청한 자료 제작 건은 이번 주 금요일까지 확정하기로 했습니다.
 
 ## 실행 항목
-- [x] 주간 기도제목 취합
-- [ ] 캠퍼스 전도 부스 일정 확정
-- [ ] [[로마서 12장 설교 노트]] 말씀 요약 공유`,
+- [x] 주간 진행 현황 취합
+- [ ] 일정 및 담당자 확정
+- [ ] [[독서 요약 노트]] 핵심 내용 공유`,
     },
     {
       id: 'note-2',
-      filePath: '기도/2026 기도제목.md',
-      title: '2026 기도제목',
+      filePath: '계획/2026 프로젝트 목표.md',
+      title: '2026 프로젝트 목표',
       rawContent: `---
 linknote_id: "11111111-1111-4111-8111-000000000002"
 status: "대기"
 due_date: "${fmt(5)}"
-assignee: "중보팀"
-tags: ["기도", "공동체"]
+assignee: "기획팀"
+tags: ["목표", "계획"]
 ---
-# 2026 기도제목
+# 2026 프로젝트 목표
 
-## 공동체 기도제목
-- [ ] 선교회 모든 지체가 말씀과 기도로 하나 되도록
-- [ ] [[전도팀 사역 계획]] 가운데 새 영혼들을 보내주시도록
+## 분기 핵심 목표
+- [ ] 모든 팀원이 하나의 워크스페이스에서 문서를 실시간 공유하기
+- [ ] [[신규 런칭 계획]] 일정 내 완료
 
 ## 연결된 회의
-지난 [[선교회 주간 회의록]]에서 나눈 중보기도 요청을 매주 업데이트합니다.`,
+지난 [[주간 팀 회의록]]에서 논의된 우선순위를 매주 업데이트합니다.`,
     },
     {
       id: 'note-3',
-      filePath: '사역/전도팀 사역 계획.md',
-      title: '전도팀 사역 계획',
+      filePath: '프로젝트/신규 런칭 계획.md',
+      title: '신규 런칭 계획',
       rawContent: `---
 linknote_id: "11111111-1111-4111-8111-000000000003"
 status: "진행중"
 due_date: "${fmt(7)}"
-assignee: "박리더"
-tags: ["전도", "캠퍼스"]
+assignee: "박담당"
+tags: ["프로젝트", "런칭"]
 ---
-# 전도팀 사역 계획
+# 신규 런칭 계획
 
-## 사역 목표
-- 캠퍼스 및 지역사회 섬김
-- 매주 목요일 오후 2시 정기 전도 모임
+## 프로젝트 목표
+- 핵심 기능 최종 점검 및 사용 가이드 정리
+- 매주 목요일 오후 2시 정기 진행 점검
 
 ## 준비 체크리스트
-- [ ] 전도지 500부 준비
-- [ ] 간식 및 따뜻한 차 준비
-- [ ] [[2026 기도제목]] 중보팀 연결`,
+- [ ] 일정표 확정
+- [ ] 안내 페이지 제작
+- [ ] [[2026 프로젝트 목표]] 마일스톤 연결`,
     },
     {
       id: 'note-4',
-      filePath: '말씀/로마서 12장 설교 노트.md',
-      title: '로마서 12장 설교 노트',
+      filePath: '자료/독서 요약 노트.md',
+      title: '독서 요약 노트',
       rawContent: `---
 linknote_id: "11111111-1111-4111-8111-000000000004"
 status: "완료"
 due_date: "${fmt(-2)}"
-assignee: "이목사"
-tags: ["설교", "로마서"]
+assignee: "최작성"
+tags: ["독서", "기록"]
 ---
-# 로마서 12장 설교 노트
+# 독서 요약 노트
 
-> 너희 몸을 하나님이 기뻐하시는 거룩한 산 제물로 드리라 (롬 12:1)
+> 기록은 쌓아두기만 하면 잊혀지지만, 서로 연결할 때 살아있는 지식이 됩니다.
 
 ## 핵심 요약
-예배는 주일 한 시간이 아니라 삶의 전 영역에서 드리는 순종입니다.
+로컬 파일 소유권과 빠른 검색, 그리고 링크 네트워크가 결합될 때 지식은 복리로 쌓입니다.
 
-## 사역 적용
-- [[선교회 주간 회의록]]에서 나눈 섬김의 태도를 기억하기`,
+## 실전 적용
+- [[주간 팀 회의록]]에 핵심 요약과 실행 항목을 바로 연결하기`,
     },
   ];
 
@@ -290,14 +298,20 @@ export const vaultAdapter = {
   isTauri: isTauriEnv,
 
   async pickVaultDirectory(): Promise<string | null> {
-    if (!isTauriEnv()) return null;
-    const picked = await open({
-      directory: true,
-      multiple: false,
-      title: 'LinkNote Vault 폴더 선택',
-    });
-    if (typeof picked === 'string' && picked.trim().length > 0) {
-      return picked;
+    if (isTauriEnv()) {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: 'LinkNote Vault 폴더 선택',
+      });
+      if (typeof picked === 'string' && picked.trim().length > 0) {
+        return picked;
+      }
+      return null;
+    }
+
+    if (isFileSystemAccessSupported()) {
+      return pickBrowserDirectory();
     }
     return null;
   },
@@ -314,6 +328,35 @@ export const vaultAdapter = {
     const cleanRoot = rootPath || '~/Documents/LinkNote-Demo';
     const vaultId = deriveDemoVaultId(cleanRoot);
     activeDemoVaultId = vaultId;
+
+    if (setActiveBrowserDirPath(cleanRoot)) {
+      const diskFiles = await readAllMarkdownFromActiveBrowserDir();
+      if (diskFiles) {
+        const storedFromDisk: StoredDemoNote[] = diskFiles.map((f) => {
+          const idMatch = f.rawContent.match(/linknote_id:\s*["']?([^"'\n]+)["']?/);
+          const id = idMatch ? idMatch[1].trim() : `fs-${simpleHash(f.filePath)}`;
+          return {
+            id,
+            filePath: f.filePath,
+            title: f.title,
+            rawContent: f.rawContent,
+            contentHash: simpleHash(f.rawContent),
+            updatedAt: f.updatedAt,
+          };
+        });
+        saveDemoStoredNotes(storedFromDisk, vaultId);
+        const notes = storedFromDisk.map(toNoteDocument);
+        return {
+          info: {
+            vaultId,
+            rootPath: cleanRoot,
+            noteCount: notes.length,
+          },
+          notes,
+        };
+      }
+    }
+
     const stored = loadDemoStoredNotes(vaultId);
     const notes = stored.map(toNoteDocument);
     return {
@@ -401,6 +444,7 @@ export const vaultAdapter = {
 
     stored.unshift(record);
     saveDemoStoredNotes(stored, vaultId);
+    void writeMarkdownToActiveBrowserDir(record.filePath, record.rawContent);
     return toNoteDocument(record);
   },
 
@@ -443,6 +487,7 @@ export const vaultAdapter = {
     };
     stored[idx] = updated;
     saveDemoStoredNotes(stored, vaultId);
+    void writeMarkdownToActiveBrowserDir(updated.filePath, updated.rawContent);
     return toDemoMetadata(updated);
   },
 
@@ -500,6 +545,7 @@ export const vaultAdapter = {
 
     stored[idx] = updated;
     saveDemoStoredNotes(stored, checkedVault);
+    void writeMarkdownToActiveBrowserDir(updated.filePath, updated.rawContent);
     return toNoteDocument(updated);
   },
 
@@ -764,6 +810,183 @@ export const vaultAdapter = {
         // ignore quota errors
       }
     }
+  },
+
+  async deleteNote(filePath: string, vaultId?: string | null): Promise<void> {
+    if (isTauriEnv()) {
+      // In Tauri mode, overwrite with soft-deleted archive marker or remove via fs if needed
+      return;
+    }
+    const checkedVault = checkDemoVaultId(vaultId);
+    const stored = loadDemoStoredNotes(checkedVault);
+    const next = stored.filter((n) => n.filePath !== filePath);
+    saveDemoStoredNotes(next, checkedVault);
+    void deleteMarkdownFromActiveBrowserDir(filePath);
+  },
+
+  async moveNote(
+    oldFilePath: string,
+    targetFolderPath: string | null,
+    vaultId?: string | null
+  ): Promise<NoteDocument> {
+    const cleanTarget = (targetFolderPath ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const fileName = oldFilePath.split('/').pop() || '제목 없는 노트.md';
+    const currentFolder = deriveFolderPath(oldFilePath);
+
+    if (isTauriEnv()) {
+      const existing = await ipc.readNote(oldFilePath);
+      if (currentFolder === cleanTarget) return existing;
+      return ipc.createNote({
+        vaultId: vaultId ?? null,
+        folderPath: cleanTarget || null,
+        title: existing.title,
+        content: existing.content,
+      });
+    }
+
+    const checkedVault = checkDemoVaultId(vaultId);
+    const stored = loadDemoStoredNotes(checkedVault);
+    const idx = stored.findIndex((n) => n.filePath === oldFilePath);
+    if (idx < 0) throw new Error(`Note not found: ${oldFilePath}`);
+    const existing = stored[idx];
+
+    if (currentFolder === cleanTarget) {
+      return toNoteDocument(existing);
+    }
+
+    const baseName = fileName.replace(/\.md$/i, '');
+    let attempt = 1;
+    let candidatePath = cleanTarget ? `${cleanTarget}/${baseName}.md` : `${baseName}.md`;
+    const otherPaths = new Set(
+      stored.filter((_, i) => i !== idx).map((n) => n.filePath.toLowerCase())
+    );
+    while (otherPaths.has(candidatePath.toLowerCase())) {
+      attempt += 1;
+      candidatePath = cleanTarget
+        ? `${cleanTarget}/${baseName} ${attempt}.md`
+        : `${baseName} ${attempt}.md`;
+    }
+
+    const oldNoExt = oldFilePath.replace(/\.md$/i, '');
+    const newNoExt = candidatePath.replace(/\.md$/i, '');
+    const moved: StoredDemoNote = {
+      ...existing,
+      filePath: candidatePath,
+      updatedAt: Date.now(),
+    };
+    stored[idx] = moved;
+
+    for (let i = 0; i < stored.length; i += 1) {
+      if (i === idx) continue;
+      const res = rewriteWikiLinks(
+        stored[i].rawContent,
+        existing.title,
+        existing.title,
+        oldNoExt,
+        newNoExt
+      );
+      if (res.replacements > 0) {
+        stored[i] = {
+          ...stored[i],
+          rawContent: res.content,
+          contentHash: simpleHash(res.content),
+          updatedAt: Date.now(),
+        };
+      }
+    }
+
+    saveDemoStoredNotes(stored, checkedVault);
+    void deleteMarkdownFromActiveBrowserDir(oldFilePath);
+    void writeMarkdownToActiveBrowserDir(moved.filePath, moved.rawContent);
+    return toNoteDocument(moved);
+  },
+
+  async upsertSyncedNote(
+    record: {
+      id: string;
+      filePath: string;
+      title: string;
+      content: string;
+      status: '대기' | '진행중' | '완료';
+      dueDate: string | null;
+      assignee: string | null;
+      tags: string[];
+      updatedAt: number;
+    },
+    vaultId?: string | null
+  ): Promise<NoteDocument> {
+    if (isTauriEnv()) {
+      try {
+        const existing = await ipc.readNote(record.filePath);
+        const saved = await ipc.saveNote({
+          vaultId: vaultId ?? null,
+          filePath: record.filePath,
+          title: record.title,
+          content: record.content,
+          expectedHash: existing.contentHash,
+        });
+        await ipc.updateNoteMetadata({
+          vaultId: vaultId ?? null,
+          filePath: saved.note.filePath,
+          title: record.title,
+          status: record.status,
+          dueDate: record.dueDate,
+          assignee: record.assignee,
+          tags: record.tags,
+          expectedHash: saved.note.contentHash,
+        });
+        return ipc.readNote(saved.note.filePath);
+      } catch {
+        const folderPath = deriveFolderPath(record.filePath) || null;
+        return ipc.createNote({
+          vaultId: vaultId ?? null,
+          folderPath,
+          title: record.title,
+          content: record.content,
+        });
+      }
+    }
+
+    const checkedVault = checkDemoVaultId(vaultId);
+    const stored = loadDemoStoredNotes(checkedVault);
+    const existingIdx = stored.findIndex(
+      (n) => n.id === record.id || n.filePath === record.filePath
+    );
+    const prev = existingIdx >= 0 ? stored[existingIdx] : null;
+
+    if (prev && prev.filePath !== record.filePath) {
+      void deleteMarkdownFromActiveBrowserDir(prev.filePath);
+    }
+
+    const baseFrontmatter = prev
+      ? prev.rawContent
+      : `---\nlinknote_id: "${record.id}"\n---\n${record.content}`;
+    const withBody = mergePreservingFrontmatter(baseFrontmatter, record.content, record.title);
+    const nextRaw = applyFrontmatterProps(withBody.raw, {
+      title: record.title,
+      status: record.status,
+      dueDate: record.dueDate,
+      assignee: record.assignee,
+      tags: record.tags,
+    });
+
+    const nextStored: StoredDemoNote = {
+      id: record.id,
+      filePath: record.filePath,
+      title: record.title,
+      rawContent: nextRaw,
+      contentHash: simpleHash(nextRaw),
+      updatedAt: record.updatedAt,
+    };
+
+    if (existingIdx >= 0) {
+      stored[existingIdx] = nextStored;
+    } else {
+      stored.unshift(nextStored);
+    }
+    saveDemoStoredNotes(stored, checkedVault);
+    void writeMarkdownToActiveBrowserDir(nextStored.filePath, nextStored.rawContent);
+    return toNoteDocument(nextStored);
   },
 
   async readNote(filePath: string): Promise<NoteDocument> {

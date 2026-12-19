@@ -178,6 +178,7 @@ export function GraphView({
   }>({ nodeId: null, panning: false, lastX: 0, lastY: 0, moved: false });
 
   const cameraRef = useRef({ x: 0, y: 0, zoom: 1 });
+  const panVelocityRef = useRef({ vx: 0, vy: 0 });
   const alphaRef = useRef(1.0);
   const rafIdRef = useRef(0);
   const scheduleRenderRef = useRef<(reheatAlpha?: number) => void>(() => {});
@@ -324,6 +325,20 @@ export function GraphView({
       rafIdRef.current = 0;
       stepSimulation();
 
+      // Apply smooth inertial camera panning after mouse release
+      if (!dragRef.current.panning) {
+        const pv = panVelocityRef.current;
+        if (Math.abs(pv.vx) > 0.08 || Math.abs(pv.vy) > 0.08) {
+          cameraRef.current.x += pv.vx;
+          cameraRef.current.y += pv.vy;
+          pv.vx *= 0.88;
+          pv.vy *= 0.88;
+        } else {
+          pv.vx = 0;
+          pv.vy = 0;
+        }
+      }
+
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.width / dpr;
       const h = canvas.height / dpr;
@@ -349,6 +364,16 @@ export function GraphView({
         }
       }
 
+      const styles = getComputedStyle(document.documentElement);
+      const accentColor = styles.getPropertyValue('--accent').trim() || '#2383e2';
+      const edgeColor = styles.getPropertyValue('--graph-edge').trim() || 'rgba(115,114,110,0.28)';
+      const edgeActiveColor =
+        styles.getPropertyValue('--graph-edge-active').trim() || 'rgba(35,131,226,0.72)';
+      const nodeColor = styles.getPropertyValue('--graph-node').trim() || '#6b6a66';
+      const ghostColor = styles.getPropertyValue('--graph-node-ghost').trim() || '#b8b7b2';
+      const labelColor = styles.getPropertyValue('--graph-label').trim() || '#3f3e3b';
+      const labelGhostColor = styles.getPropertyValue('--graph-label-ghost').trim() || '#8f8e8a';
+
       // Draw edges
       for (const edge of edgesRef.current) {
         const s = nodeById.get(edge.source);
@@ -359,9 +384,7 @@ export function GraphView({
         ctx.beginPath();
         ctx.moveTo(s.x, s.y);
         ctx.lineTo(t.x, t.y);
-        ctx.strokeStyle = highlighted
-          ? 'rgba(129, 140, 248, 0.85)'
-          : 'rgba(113, 113, 122, 0.3)';
+        ctx.strokeStyle = highlighted ? edgeActiveColor : edgeColor;
         ctx.lineWidth = highlighted ? 1.8 : 1;
         ctx.stroke();
       }
@@ -371,42 +394,54 @@ export function GraphView({
         const radius = Math.min(14, 6 + node.degree * 1.4);
         const isActive = node.id === activeNoteIdRef.current;
         const isHovered = node.id === hoveredIdRef.current;
+        // Single-focus rule: highlight ONLY the currently focused node (hover overrides active)
+        const isPrimaryFocus = node.id === focusId;
+        const isSecondaryActive = isActive && hoveredIdRef.current !== null && !isHovered;
         const dimmed = focusId ? !connectedToFocus.has(node.id) : false;
+
+        ctx.save();
+        if (dimmed) ctx.globalAlpha = 0.26;
 
         ctx.beginPath();
         ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
         if (node.isGhost) {
-          ctx.fillStyle = dimmed ? 'rgba(63, 63, 70, 0.4)' : 'rgba(82, 82, 91, 0.7)';
+          ctx.fillStyle = isPrimaryFocus ? accentColor : ghostColor;
           ctx.fill();
           ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = '#71717a';
+          ctx.strokeStyle = isPrimaryFocus ? accentColor : nodeColor;
           ctx.stroke();
           ctx.setLineDash([]);
         } else {
-          ctx.fillStyle = isActive
-            ? '#818cf8'
-            : isHovered
-            ? '#a5b4fc'
-            : dimmed
-            ? 'rgba(113, 113, 122, 0.35)'
-            : '#e4e4e7';
+          ctx.fillStyle = isPrimaryFocus ? accentColor : nodeColor;
           ctx.fill();
+          if (isSecondaryActive) {
+            ctx.beginPath();
+            ctx.arc(node.x, node.y, radius + 3.5, 0, Math.PI * 2);
+            ctx.strokeStyle = accentColor;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
         }
 
-        ctx.font = `${isActive || isHovered ? '600 ' : ''}12px system-ui, -apple-system, sans-serif`;
+        ctx.font = `${isPrimaryFocus ? '600 ' : ''}12px Pretendard, -apple-system, sans-serif`;
         ctx.textAlign = 'center';
-        ctx.fillStyle = dimmed
-          ? 'rgba(161, 161, 170, 0.35)'
-          : isActive || isHovered
-          ? '#e0e7ff'
-          : '#d4d4d8';
-        ctx.fillText(node.label, node.x, node.y + radius + 14);
+        ctx.fillStyle = isPrimaryFocus
+          ? accentColor
+          : node.isGhost
+          ? labelGhostColor
+          : labelColor;
+        ctx.fillText(node.label, node.x, node.y + radius + 15);
+        ctx.restore();
       }
 
       ctx.restore();
 
-      // Issue 16 Fix: Stop requestAnimationFrame once alpha settles below threshold
-      if (alphaRef.current >= ALPHA_MIN || dragRef.current.nodeId !== null) {
+      const hasInertia =
+        Math.abs(panVelocityRef.current.vx) > 0.08 ||
+        Math.abs(panVelocityRef.current.vy) > 0.08;
+
+      // Issue 16 Fix: Stop requestAnimationFrame once alpha & pan inertia settle
+      if (alphaRef.current >= ALPHA_MIN || dragRef.current.nodeId !== null || hasInertia) {
         rafIdRef.current = requestAnimationFrame(drawFrame);
       }
     };
@@ -423,6 +458,20 @@ export function GraphView({
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
+      // Apply smooth inertial camera panning after mouse release
+      if (!dragRef.current.panning) {
+        const pv = panVelocityRef.current;
+        if (Math.abs(pv.vx) > 0.08 || Math.abs(pv.vy) > 0.08) {
+          cameraRef.current.x += pv.vx;
+          cameraRef.current.y += pv.vy;
+          pv.vx *= 0.88;
+          pv.vy *= 0.88;
+        } else {
+          pv.vx = 0;
+          pv.vy = 0;
+        }
+      }
+
       const dpr = window.devicePixelRatio || 1;
       canvas.width = Math.max(1, Math.floor(rect.width * dpr));
       canvas.height = Math.max(1, Math.floor(rect.height * dpr));
@@ -432,7 +481,16 @@ export function GraphView({
     window.addEventListener('resize', resize);
     scheduleRender(1.0);
 
+    const themeObserver = new MutationObserver(() => {
+      scheduleRender();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+
     return () => {
+      themeObserver.disconnect();
       if (rafIdRef.current !== 0) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
@@ -464,11 +522,13 @@ export function GraphView({
   };
 
   return (
-    <div className="relative flex-1 overflow-hidden bg-zinc-950">
-      <div className="pointer-events-none absolute left-6 top-5 z-10 rounded-lg border border-zinc-800/80 bg-zinc-900/80 px-3 py-2 text-xs text-zinc-300 backdrop-blur">
-        <div className="font-medium text-zinc-100">그래프 뷰 (Barnes–Hut 최적화)</div>
-        <div className="mt-0.5 text-[11px] text-zinc-400">
-          노드 클릭: 노트 열기 · 드래그: 이동 · 휠: 확대/축소 · 안정화 시 CPU 0% 자동 정지
+    <div className="relative flex-1 overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="pointer-events-none absolute left-6 top-5 z-10 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs">
+        <div className="font-semibold text-[var(--text-primary)]">
+          지식 그래프 · {initialNodes.length}개 노드 · {edges.length}개 연결
+        </div>
+        <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+          노드 클릭: 노트 열기 · 드래그: 이동 · 휠: 확대/축소
         </div>
       </div>
 
@@ -508,7 +568,13 @@ export function GraphView({
           if (d.panning) {
             cameraRef.current.x += dx;
             cameraRef.current.y += dy;
-            requestWake();
+            panVelocityRef.current = { vx: dx * 0.72, vy: dy * 0.72 };
+            // Subtle elastic parallax so nodes feel fluid rather than rigid
+            for (const n of nodesRef.current) {
+              n.vx -= dx * 0.012;
+              n.vy -= dy * 0.012;
+            }
+            requestWake(0.18);
             return;
           }
 
@@ -530,14 +596,71 @@ export function GraphView({
           }
           dragRef.current.nodeId = null;
           dragRef.current.panning = false;
+          requestWake();
+        }}
+        onMouseLeave={() => {
+          dragRef.current.nodeId = null;
+          dragRef.current.panning = false;
+          setHoveredId(null);
+          requestWake();
         }}
         onWheel={(e) => {
           e.preventDefault();
-          const factor = e.deltaY < 0 ? 1.08 : 0.92;
-          cameraRef.current.zoom = Math.min(2.5, Math.max(0.4, cameraRef.current.zoom * factor));
+          const canvas = canvasRef.current;
+          if (!canvas) return;
+          const rect = canvas.getBoundingClientRect();
+          const cam = cameraRef.current;
+          const factor = e.deltaY < 0 ? 1.09 : 0.92;
+          const nextZoom = Math.min(2.6, Math.max(0.35, cam.zoom * factor));
+          // Cursor-centered zoom
+          const mx = e.clientX - rect.left - rect.width / 2;
+          const my = e.clientY - rect.top - rect.height / 2;
+          const ratio = nextZoom / cam.zoom;
+          cam.x = mx - (mx - cam.x) * ratio;
+          cam.y = my - (my - cam.y) * ratio;
+          cam.zoom = nextZoom;
           requestWake();
         }}
       />
+
+      {/* Minimal Zoom / Recenter Controls */}
+      <div className="absolute bottom-5 right-6 z-10 flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1 text-xs">
+        <button
+          type="button"
+          onClick={() => {
+            cameraRef.current.zoom = Math.min(2.6, cameraRef.current.zoom * 1.2);
+            requestWake();
+          }}
+          className="rounded px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+          title="확대"
+        >
+          +
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            cameraRef.current.zoom = Math.max(0.35, cameraRef.current.zoom * 0.82);
+            requestWake();
+          }}
+          className="rounded px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+          title="축소"
+        >
+          −
+        </button>
+        <div className="h-3.5 w-px bg-[var(--border-hairline)]" />
+        <button
+          type="button"
+          onClick={() => {
+            cameraRef.current = { x: 0, y: 0, zoom: 1 };
+            panVelocityRef.current = { vx: 0, vy: 0 };
+            requestWake(0.5);
+          }}
+          className="rounded px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+          title="중앙으로 맞춤"
+        >
+          맞춤
+        </button>
+      </div>
     </div>
   );
 }

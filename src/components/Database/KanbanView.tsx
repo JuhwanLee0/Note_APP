@@ -13,10 +13,22 @@ interface KanbanViewProps {
   onUpdateStatus: (noteId: string, status: NoteStatus) => void;
 }
 
-const COL_HEADER_STYLE: Record<NoteStatus, string> = {
-  대기: 'border-zinc-700 text-zinc-300',
-  진행중: 'border-amber-500/40 text-amber-300',
-  완료: 'border-emerald-500/40 text-emerald-300',
+const COL_BADGE_STYLE: Record<NoteStatus, React.CSSProperties> = {
+  대기: {
+    backgroundColor: 'var(--status-wait-bg)',
+    color: 'var(--status-wait-fg)',
+    borderColor: 'var(--status-wait-border)',
+  },
+  진행중: {
+    backgroundColor: 'var(--status-prog-bg)',
+    color: 'var(--status-prog-fg)',
+    borderColor: 'var(--status-prog-border)',
+  },
+  완료: {
+    backgroundColor: 'var(--status-done-bg)',
+    color: 'var(--status-done-fg)',
+    borderColor: 'var(--status-done-border)',
+  },
 };
 
 export function KanbanView({
@@ -29,13 +41,13 @@ export function KanbanView({
   const [hoverCol, setHoverCol] = useState<NoteStatus | null>(null);
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden p-6">
-      <div className="mb-4">
-        <h2 className="text-base font-semibold text-zinc-100">
+    <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] px-8 py-6">
+      <div className="mb-5">
+        <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
           칸반 보드 · {selectedFolder ? selectedFolder : '전체 폴더'}
         </h2>
-        <p className="text-xs text-zinc-400">
-          카드를 드래그하면 해당 노트의 상태가 로컬 `.md` 또는 `Y.Doc`에 자동 반영됩니다.
+        <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+          카드를 드래그하면 해당 노트의 상태가 로컬 `.md`와 동기화 세션에 즉시 반영됩니다.
         </p>
       </div>
 
@@ -59,20 +71,25 @@ export function KanbanView({
                 if (id) onUpdateStatus(id, status);
                 setDraggingId(null);
               }}
-              className={`flex flex-col overflow-hidden rounded-xl border bg-zinc-900/40 p-3 transition-colors ${
-                isOver ? 'border-indigo-500 bg-indigo-500/5' : 'border-zinc-800/80'
+              className={`flex flex-col overflow-hidden rounded-xl border p-3 transition-colors ${
+                isOver
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-sidebar)]'
               }`}
             >
-              <div
-                className={`mb-3 flex items-center justify-between border-b pb-2 text-xs font-semibold ${COL_HEADER_STYLE[status]}`}
-              >
-                <span>{status}</span>
-                <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+              <div className="mb-3 flex items-center justify-between px-1">
+                <span
+                  style={COL_BADGE_STYLE[status]}
+                  className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold"
+                >
+                  {status}
+                </span>
+                <span className="text-xs font-medium text-[var(--text-muted)]">
                   {colItems.length}
                 </span>
               </div>
 
-              <div className="flex-1 space-y-2.5 overflow-y-auto pr-1">
+              <div className="flex-1 space-y-2.5 overflow-y-auto pr-0.5">
                 {colItems.map((item) => (
                   <div
                     key={item.noteId}
@@ -85,39 +102,41 @@ export function KanbanView({
                       setDraggingId(null);
                       setHoverCol(null);
                     }}
-                    className="cursor-grab rounded-lg border border-zinc-800 bg-zinc-900 p-3 shadow-xs transition-colors hover:border-indigo-500/40 active:cursor-grabbing"
+                    className="cursor-grab rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 transition-colors hover:border-[var(--border-strong)] active:cursor-grabbing"
                   >
                     <button
                       type="button"
                       onClick={() => onSelectNote(item.noteId)}
-                      className="flex w-full items-start gap-2 text-left text-xs font-medium text-zinc-100 hover:text-indigo-300"
+                      className="flex w-full items-start gap-2 text-left text-[13px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
                     >
-                      <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                      <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                       <span className="line-clamp-2">{item.title}</span>
                     </button>
 
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-                      {item.dueDate && (
-                        <span className="inline-flex items-center gap-1">
-                          <Calendar className="h-3 w-3" />
-                          {item.dueDate}
-                        </span>
-                      )}
-                      {item.assignee && (
-                        <span className="inline-flex items-center gap-1">
-                          <User className="h-3 w-3" />
-                          {item.assignee}
-                        </span>
-                      )}
-                    </div>
+                    {(item.dueDate || item.assignee) && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+                        {item.dueDate && (
+                          <span className="inline-flex items-center gap-1">
+                            <Calendar className="h-3 w-3 text-[var(--text-muted)]" />
+                            {item.dueDate}
+                          </span>
+                        )}
+                        {item.assignee && (
+                          <span className="inline-flex items-center gap-1">
+                            <User className="h-3 w-3 text-[var(--text-muted)]" />
+                            {item.assignee}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
-                    <div className="mt-2.5 flex items-center gap-1">
+                    <div className="mt-3 flex items-center gap-1.5 border-t border-[var(--border-hairline)] pt-2">
                       {NOTE_STATUSES.filter((s) => s !== status).map((next) => (
                         <button
                           key={next}
                           type="button"
                           onClick={() => onUpdateStatus(item.noteId, next)}
-                          className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+                          className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
                         >
                           → {next}
                         </button>
