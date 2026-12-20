@@ -1,3 +1,4 @@
+import { pendingChange, publishLocal, recordChange, stageDeletion } from './manifestChanges';
 import { rememberAttachmentHashes, scheduleAttachmentSync } from '../features/sync/attachmentQueue';
 import { create } from 'zustand';
 import {
@@ -182,6 +183,7 @@ interface NoteState {
     entries: ManifestNoteRecord[];
     isInitial: boolean;
     changedIds?: ReadonlySet<string>;
+    fromCache?: boolean;
     boundEpoch?: number;
   }) => Promise<void>;
 }
@@ -527,19 +529,51 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const oldCfg = syncStore.getFolderConfig(oldFolder, vaultId);
     const noteExcluded = syncStore.isNoteExcluded(target.id, vaultId);
 
+    const epoch = vaultSwitchEpoch;
+    const previousSpace = !noteExcluded && oldCfg.syncMode !== 'local_only' &&
+      oldCfg.role !== 'reader' && (newCfg.syncMode === 'local_only' || newCfg.spaceId !== oldCfg.spaceId)
+      ? oldCfg.spaceId : null;
+    let rollback: (() => void) | undefined;
+    let moved: NoteDocument;
+    try {
+      if (previousSpace) rollback = stageDeletion(vaultId, previousSpace, target.id);
+      moved = await vaultAdapter.moveNote(target.filePath, cleanTarget || null, vaultId);
+    } catch (err) {
+      rollback?.();
+      if (epoch === vaultSwitchEpoch) set({ conflictMessage: '이동 실패: ' + String(err) });
+      return;
+    }
+    if (epoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return;
     syncManager.disconnectNote(vaultId, target.id);
-
-    const moved = await vaultAdapter.moveNote(target.filePath, cleanTarget || null, vaultId);
-    const nextNotes = get().notes.map((n) => (n.id === moved.id ? moved : n));
+    if (noteExcluded && target.id !== moved.id) syncStore.setNoteExcluded(moved.id, true, vaultId);
+    let nextNotes = get().notes.filter(n => n.id !== moved.id || n.id === target.id)
+      .map(n => n.id === target.id ? moved : n);
+    if (!nextNotes.some(n => n.id === moved.id)) nextNotes.push(moved);
     const [metadataRecords, derivedFolders] = await Promise.all([
       vaultAdapter.listNoteMetadata(null, nextNotes),
       vaultAdapter.listFolders(nextNotes),
     ]);
+    if (epoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return;
+    // The adapter rewrites inbound links as part of the move. Reload only
+    // affected bodies and hashes, so the next edit does not see a stale hash.
+    const before = new Map(nextNotes.map(n => [n.id, n]));
+    const rewritten: NoteDocument[] = [];
+    for (const m of metadataRecords) {
+      const prior = before.get(m.noteId);
+      if (prior && prior.id !== moved.id && prior.contentHash !== m.contentHash) {
+        const doc = await vaultAdapter.readNote(m.filePath);
+        if (epoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return;
+        rewritten.push(doc);
+      }
+    }
+    const updates = new Map(rewritten.map(n => [n.id, n]));
+    nextNotes = nextNotes.map(n => updates.get(n.id) ?? n);
     const folders = mergeFoldersWithCustom(vaultId, derivedFolders);
-    const activeNoteId = get().activeNoteId;
+    const activeNoteId = get().activeNoteId === target.id ? moved.id : get().activeNoteId;
     const active = nextNotes.find((n) => n.id === activeNoteId) ?? null;
 
     set({
+      activeNoteId,
       notes: nextNotes,
       metadataRecords,
       folders,
@@ -548,13 +582,8 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     });
 
     if (!noteExcluded) {
-      if (
-        oldCfg.syncMode !== 'local_only' &&
-        oldCfg.spaceId &&
-        oldCfg.role !== 'reader' &&
-        (newCfg.syncMode === 'local_only' || newCfg.spaceId !== oldCfg.spaceId)
-      ) {
-        spaceManifestManager.getOrCreateSession(oldCfg.spaceId).markDeleted({
+      if (previousSpace) {
+        spaceManifestManager.getOrCreateSession(previousSpace).markDeleted({
           id: target.id,
           filePath: target.filePath,
           folderPath: oldFolder,
@@ -564,14 +593,20 @@ export const useNoteStore = create<NoteState>((set, get) => ({
 
       if (newCfg.syncMode !== 'local_only' && newCfg.spaceId && newCfg.role !== 'reader') {
         const movedMeta = metadataRecords.find((m) => m.noteId === moved.id) ?? null;
-        spaceManifestManager
-          .getOrCreateSession(newCfg.spaceId)
-          .upsertEntry(buildManifestRecord(moved, movedMeta));
+        publishLocal(vaultId, newCfg.spaceId, buildManifestRecord(moved, movedMeta));
         manifestSyncedHashes.set(`${vaultId}:${moved.id}`, moved.contentHash);
         void get().syncActiveManifests();
       }
     }
 
+    for (const doc of rewritten) {
+      const cfg = syncStore.getFolderConfig(deriveFolderPath(doc.filePath), vaultId);
+      if (cfg.spaceId && cfg.syncMode !== 'local_only' && cfg.role !== 'reader' &&
+          !syncStore.isNoteExcluded(doc.id, vaultId)) {
+        publishLocal(vaultId, cfg.spaceId,
+          buildManifestRecord(doc, metadataRecords.find(m => m.noteId === doc.id)));
+      }
+    }
     if (activeNoteId === moved.id) {
       get().selectNote(moved.id);
     }
@@ -605,32 +640,43 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const syncStore = useFolderSyncStore.getState();
     const cfg = syncStore.getFolderConfig(folderPath, vaultId);
     const noteExcluded = syncStore.isNoteExcluded(target.id, vaultId);
+    const deleteSpace = !noteExcluded && cfg.syncMode !== 'local_only' && cfg.role !== 'reader'
+      ? cfg.spaceId : null;
+    const trash = useTrashAndHistoryStore.getState();
+    let rollback: (() => void) | undefined;
+    let trashId: string | undefined;
     try {
+      if (deleteSpace) rollback = stageDeletion(vaultId, deleteSpace, target.id);
+      trashId = trash.moveToTrash(
+        vaultId, target, noteExcluded || cfg.excluded === true,
+        get().metadataRecords.find(m => m.noteId === target.id)
+      ).id;
       await vaultAdapter.deleteNote(target.filePath, vaultId);
     } catch (err) {
+      rollback?.();
+      if (trashId) trash.removeFromTrash(trashId);
       set({ conflictMessage: err instanceof Error ? err.message : '파일 삭제 실패' });
       return;
     }
     if (get().vaultId !== vaultId) return;
     syncManager.disconnectNote(vaultId, target.id);
 
-    if (!noteExcluded && cfg.syncMode !== 'local_only' && cfg.spaceId && cfg.role !== 'reader') {
-      const manifestSession = spaceManifestManager.getOrCreateSession(cfg.spaceId);
+    if (deleteSpace) {
+      const manifestSession = spaceManifestManager.getOrCreateSession(deleteSpace);
       manifestSession.markDeleted({
         id: target.id,
         filePath: target.filePath,
         folderPath,
         title: target.title,
       });
-      void get().syncActiveManifests();
     }
 
-    useTrashAndHistoryStore.getState().moveToTrash(vaultId, target);
     const nextNotes = get().notes.filter((n) => n.id !== noteId);
     const [metadataRecords, derivedFolders] = await Promise.all([
       vaultAdapter.listNoteMetadata(null, nextNotes),
       vaultAdapter.listFolders(nextNotes),
     ]);
+    if (get().vaultId !== vaultId) return;
     const folders = mergeFoldersWithCustom(vaultId, derivedFolders);
     const nextActive =
       activeNoteId === noteId
@@ -649,6 +695,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       activeNoteId: nextActive?.id ?? null,
       backlinks: nextActive ? computeBacklinks(nextActive, nextNotes) : [],
     });
+    if (deleteSpace) void get().syncActiveManifests();
     if (nextActive && activeNoteId === noteId) {
       get().selectNote(nextActive.id);
     }
@@ -1073,9 +1120,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       const cfg = useFolderSyncStore.getState().getFolderConfig(noteFolder, boundVaultId);
       if (cfg.syncMode !== 'local_only' && cfg.spaceId && cfg.role !== 'reader') {
         const savedMeta = metadataRecords.find((m) => m.noteId === saved.id) ?? null;
-        spaceManifestManager
-          .getOrCreateSession(cfg.spaceId)
-          .upsertEntry(buildManifestRecord(saved, savedMeta));
+        publishLocal(boundVaultId, cfg.spaceId, buildManifestRecord(saved, savedMeta));
         manifestSyncedHashes.set(`${boundVaultId}:${saved.id}`, saved.contentHash);
         void get().syncActiveManifests();
         get().selectNote(saved.id);
@@ -1199,7 +1244,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         if (isSynced && cfg.spaceId && cfg.role !== 'reader') {
           const savedMeta = metadataRecords.find((m) => m.noteId === saved.id) ?? null;
           const manifestSession = spaceManifestManager.getOrCreateSession(cfg.spaceId);
-          manifestSession.upsertEntry(buildManifestRecord(saved, savedMeta));
+          publishLocal(boundVaultId, cfg.spaceId, buildManifestRecord(saved, savedMeta));
           if (manifestSession.isConnected) {
             offlineDirtyNoteIds.delete(`${boundVaultId}:${saved.id}`);
           } else {
@@ -1309,9 +1354,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         if (isSynced && cfg.spaceId && cfg.role !== 'reader') {
           const refreshedNote = get().notes.find((n) => n.id === updatedRecord.noteId);
           if (refreshedNote) {
-            spaceManifestManager
-              .getOrCreateSession(cfg.spaceId)
-              .upsertEntry(buildManifestRecord(refreshedNote, updatedRecord));
+            publishLocal(boundVaultId, cfg.spaceId, buildManifestRecord(refreshedNote, updatedRecord));
           }
         }
       } catch (err) {
@@ -1367,9 +1410,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         cfg.role !== 'reader'
       ) {
         const meta = latestMeta.find((m) => m.noteId === doc.id) ?? null;
-        spaceManifestManager
-          .getOrCreateSession(cfg.spaceId)
-          .upsertEntry(buildManifestRecord(doc, meta));
+        publishLocal(vaultId, cfg.spaceId, buildManifestRecord(doc, meta));
         manifestSyncedHashes.set(`${vaultId}:${doc.id}`, doc.contentHash);
       }
     }
@@ -1749,6 +1790,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           vaultId: boundVaultId,
           spaceId,
           entries: manifestSession.getAllEntries(),
+          fromCache: true,
           isInitial: true,
           boundEpoch,
         });
@@ -1803,6 +1845,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     entries,
     isInitial,
     changedIds,
+    fromCache = false,
     boundEpoch = vaultSwitchEpoch,
   }) => {
     const run = async () => {
@@ -1858,6 +1901,27 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           continue;
         }
         const local = byId.get(entry.id);
+        const pending = pendingChange(boundVaultId, spaceId, entry.id);
+        const writable = syncStore.getFolderConfig(entry.folderPath, boundVaultId).role !== 'reader';
+        // Never let a previous space delete or overwrite the note at its new location.
+        const movedAway = local && !isFolderMappedToSpace(deriveFolderPath(local.filePath));
+        if (pending?.kind === 'delete' && (!local || movedAway)) {
+          if (entry.deletedAt !== null) {
+            if (!fromCache) recordChange(boundVaultId, spaceId, entry.id);
+          } else if (writable && entry.updatedAt <= pending.at) {
+            spaceManifestManager.getOrCreateSession(spaceId).markDeleted(entry);
+          } else {
+            set({ conflictMessage: '원격 변경 또는 권한 변경으로 삭제 동기화를 보류했습니다.' });
+          }
+          continue;
+        }
+        if (movedAway || pending?.kind === 'delete') continue;
+        if (local && pending?.kind === 'edit') {
+          // A cached snapshot may carry a later timestamp from a prior session.
+          // Only a live manifest can resolve conflicts with unsent edits.
+          if (fromCache && Math.max(entry.updatedAt, entry.deletedAt ?? 0) > local.updatedAt) continue;
+          offlineDirtyNoteIds.add(`${boundVaultId}:${local.id}`);
+        }
         // An old tombstone must never delete a different note reusing the path.
         if (!local && byPath.has(entry.filePath)) {
           if (entry.deletedAt === null) set({ conflictMessage: `동일 경로에 다른 노트가 있습니다: ${entry.filePath}` });
@@ -1871,7 +1935,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
             const localModifiedOffline =
               offlineDirtyNoteIds.has(noteKey) ||
               (lastSyncedHash !== undefined && lastSyncedHash !== local.contentHash);
-            if (localModifiedOffline && local.updatedAt > entry.deletedAt) {
+            if (localModifiedOffline && local.updatedAt >= entry.deletedAt) {
               const cfg = syncStore.getFolderConfig(entry.folderPath, boundVaultId);
               const session = spaceManifestManager.getSession(spaceId);
               if (session && cfg.role !== 'reader') {
@@ -1898,7 +1962,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
               .getVaultTrash(boundVaultId)
               .some((t) => t.originalNoteId === local.id);
             if (!alreadyTrashed) {
-              trashStore.moveToTrash(boundVaultId, local);
+              trashStore.moveToTrash(boundVaultId, local, false, metaById.get(local.id));
             }
             syncManager.disconnectNote(boundVaultId, local.id);
             manifestSyncedHashes.delete(noteKey);
@@ -1929,10 +1993,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           local.id !== entry.id ||
           local.filePath !== entry.filePath ||
           local.title !== entry.title ||
-          local.content.trim() !== entry.content.trim() ||
+          local.content !== entry.content ||
           metaDiffers;
 
         if (!docDiffers) {
+          if (!fromCache && pending?.kind === 'edit' && local && local.content === entry.content) {
+            recordChange(boundVaultId, spaceId, entry.id);
+            offlineDirtyNoteIds.delete(boundVaultId + ':' + entry.id);
+          }
           if (local) {
             manifestSyncedHashes.set(`${boundVaultId}:${local.id}`, local.contentHash);
             if (local.updatedAt !== entry.updatedAt) {
@@ -1973,7 +2041,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
             offlineDirtyNoteIds.has(noteKey) ||
             (lastSyncedHash !== undefined && lastSyncedHash !== local.contentHash);
           if (localModifiedOffline) {
-            if (local.updatedAt > entry.updatedAt) {
+            if (local.updatedAt >= entry.updatedAt) {
               const cfg = syncStore.getFolderConfig(entry.folderPath, boundVaultId);
               const session = spaceManifestManager.getSession(spaceId);
               if (session && cfg.role !== 'reader') {
@@ -1983,7 +2051,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
               }
               continue;
             }
-            if (local.content.trim() !== entry.content.trim()) {
+            if (local.content !== entry.content) {
               const conflictDoc = await vaultAdapter.createNote({
                 vaultId: boundVaultId,
                 folderPath: entry.folderPath || null,
@@ -2062,7 +2130,8 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           }
         }
 
-        manifestSyncedHashes.set(`${boundVaultId}:${upserted.id}`, upserted.contentHash);
+        if (pending?.kind === 'edit') recordChange(boundVaultId, spaceId, entry.id);
+        manifestSyncedHashes.set(boundVaultId + ':' + upserted.id, upserted.contentHash);
 
         const activeSession = syncManager.getSession(boundVaultId, upserted.id);
         if (activeSession && !activeSession.isDisposed) {

@@ -1,6 +1,6 @@
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import { useNoteStore } from '../../stores/noteStore';
-import { deriveFolderPath } from '../database/frontmatterProps';
+import { applyFrontmatterProps, deriveFolderPath, NOTE_STATUSES, type FrontmatterProps } from '../database/frontmatterProps';
 import { extractReferencedAssets } from '../sync/attachmentSync';
 import { useFolderSyncStore } from '../sync/folderSyncStore';
 import type { NoteDocument } from '../../types';
@@ -33,6 +33,8 @@ interface BackupNotes {
     filePath: string;
     content: string;
     updatedAt: number;
+    properties?: FrontmatterProps;
+    localOnly?: boolean;
   }>;
 }
 
@@ -132,8 +134,19 @@ export async function buildVaultBackupBundle(
   includeAttachments: boolean,
   vaultId: string
 ): Promise<VaultBackupBundle> {
-  const snapshot = notes.map(({ id, title, filePath, content, updatedAt }) =>
-    ({ id, title, filePath, content, updatedAt }));
+  const state = useNoteStore.getState();
+  const metadata = new Map((state.vaultId === vaultId ? state.metadataRecords : [])
+    .map(m => [m.noteId, m]));
+  const sync = useFolderSyncStore.getState();
+  const snapshot = notes.map(({ id, title, filePath, content, updatedAt }) => {
+    const m = metadata.get(id);
+    const properties = m && {
+      status: m.status, dueDate: m.dueDate, assignee: m.assignee, tags: [...m.tags],
+    };
+    const localOnly = sync.isNoteExcluded(id, vaultId) ||
+      sync.getFolderConfig(deriveFolderPath(filePath), vaultId).excluded === true;
+    return { id, title, filePath, content, updatedAt, properties, localOnly };
+  });
   const attachments: BackupAttachment[] = [];
   if (includeAttachments) {
     for (const relPath of referencedFiles(snapshot).keys()) {
@@ -187,6 +200,15 @@ function validateBundle(data: unknown): asserts data is VaultBackupBundle {
       safePath(note.filePath) && /\.md$/i.test(note.filePath) && !paths.has(note.filePath) &&
       typeof note.content === 'string' && validTime(note.updatedAt),
       `${index + 1}번째 노트의 필드 또는 중복 경로를 확인해 주세요.`);
+    check(note.localOnly === undefined || typeof note.localOnly === 'boolean');
+    if (note.properties !== undefined) {
+      const m = note.properties;
+      const scalar = (s: unknown) => typeof s === 'string' && !/[\r\n\0]/.test(s);
+      check(m && NOTE_STATUSES.includes(m.status) &&
+        (m.dueDate === null || scalar(m.dueDate)) &&
+        (m.assignee === null || scalar(m.assignee)) &&
+        Array.isArray(m.tags) && m.tags.every(scalar), '노트 속성이 잘못되었습니다.');
+    }
     ids.add(note.id);
     paths.add(note.filePath);
   }
@@ -244,17 +266,49 @@ export async function restoreVaultBackup(
 
   // Match each existing document at most once. Different contents are retained
   // as new notes using the adapter's non-overwriting filename allocator.
-  const available = new Map<string, number>();
-  const key = (note: BackupNotes['notes'][number]) =>
-    JSON.stringify([deriveFolderPath(note.filePath), note.title, note.content]);
-  for (const doc of state.notes) available.set(key(doc), (available.get(key(doc)) ?? 0) + 1);
+  const available = new Set(state.notes);
+  const metadata = new Map(useNoteStore.getState().metadataRecords.map(m => [m.noteId, m]));
+  const byTitle = new Map<string, NoteDocument[]>();
+  const copies = new Map<string, NoteDocument[]>();
+  const paths = new Set<string>();
+  function index(map: Map<string, NoteDocument[]>, key: string, doc: NoteDocument) {
+    const group = map.get(key) ?? [];
+    group.push(doc);
+    map.set(key, group);
+  }
+  for (const doc of state.notes) {
+    const folder = deriveFolderPath(doc.filePath);
+    paths.add(doc.filePath.toLowerCase());
+    index(byTitle, JSON.stringify([folder, doc.title]), doc);
+    const base = doc.title.replace(/ (?:[2-9]|[1-9]\d+)$/, '');
+    if (base !== doc.title) index(copies, JSON.stringify([folder, base]), doc);
+  }
   const plan = bundle.notes.filter(note => {
     const folder = deriveFolderPath(note.filePath);
     const cfg = useFolderSyncStore.getState().getFolderConfig(folder, vaultId);
     check(cfg.syncMode === 'local_only' || cfg.role !== 'reader', `읽기 전용 폴더입니다 · ${folder || '루트'}`);
-    const count = available.get(key(note)) ?? 0;
-    if (count) available.set(key(note), count - 1);
-    return !count;
+    const key = JSON.stringify([folder, note.title]);
+    const matches = (doc: NoteDocument, content: string) => {
+      if (!available.has(doc) || doc.content !== content) return false;
+      if (note.localOnly && !cfg.excluded &&
+          !useFolderSyncStore.getState().isNoteExcluded(doc.id, vaultId)) return false;
+      const m = metadata.get(doc.id);
+      const p = note.properties;
+      return !p || (m && m.status === p.status && m.dueDate === p.dueDate &&
+        m.assignee === p.assignee && JSON.stringify(m.tags) === JSON.stringify(p.tags));
+    };
+    let existing = byTitle.get(key)?.find(doc => matches(doc, note.content));
+    // The create command suffixes both the title and a matching first heading
+    // when the original path is occupied. Recognize that copy on a retry.
+    if (!existing && (byTitle.has(key) || paths.has(note.filePath.toLowerCase()))) {
+      existing = copies.get(key)?.find(doc => {
+        const body = note.content.startsWith('# ' + note.title)
+          ? '# ' + doc.title + note.content.slice(note.title.length + 2) : note.content;
+        return matches(doc, body);
+      });
+    }
+    if (existing) available.delete(existing);
+    return !existing;
   });
 
   let completed = 0;
@@ -267,7 +321,11 @@ export async function restoreVaultBackup(
     }
     for (const note of plan) {
       guard();
-      await createNote(note.title, note.content, deriveFolderPath(note.filePath) || null);
+      const content = note.properties
+        ? applyFrontmatterProps(note.content, note.properties) : note.content;
+      const folder = deriveFolderPath(note.filePath) || null;
+      if (note.localOnly) await createNote(note.title, content, folder, true);
+      else await createNote(note.title, content, folder);
       completed++;
     }
   } catch (error) {

@@ -961,11 +961,11 @@ fn build_snippet(
     needle: &str,
 ) -> String {
     if let Some(byte_pos) = body_lower.find(needle) {
-        return slice_around(body, body_lower, byte_pos, needle.chars().count());
+        return slice_around(body, byte_pos, needle.chars().count());
     }
 
     if let Some(byte_pos) = ocr_lower.find(needle) {
-        let excerpt = slice_around(ocr_text, ocr_lower, byte_pos, needle.chars().count());
+        let excerpt = slice_around(ocr_text, byte_pos, needle.chars().count());
         return format!("[첨부 OCR] {excerpt}");
     }
 
@@ -976,8 +976,19 @@ fn build_snippet(
     body.chars().take(120).collect()
 }
 
-fn slice_around(text: &str, text_lower: &str, byte_pos: usize, needle_chars: usize) -> String {
-    let char_pos = text_lower[..byte_pos].chars().count();
+fn slice_around(text: &str, byte_pos: usize, needle_chars: usize) -> String {
+    // One source character can expand into multiple lowercase code points.
+    // Map the match byte offset back to a source character before slicing.
+    let mut remaining = byte_pos;
+    let mut char_pos = 0usize;
+    for ch in text.chars() {
+        let width: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        if remaining < width {
+            break;
+        }
+        remaining -= width;
+        char_pos += 1;
+    }
     let chars: Vec<char> = text.chars().collect();
     let start = char_pos.saturating_sub(40);
     let end = (char_pos + needle_chars + 60).min(chars.len());
@@ -1030,6 +1041,15 @@ mod tests {
         assert_eq!(links[1].target_text, "회의록");
         assert_eq!(links[2].target_text, "폴더/설교");
         assert_ne!(links[0].position, links[1].position);
+    }
+
+    #[test]
+    fn snippet_after_expanding_lowercase_in_body_and_ocr() {
+        let text = "İ".repeat(50) + "x";
+        let lower = text.to_lowercase();
+        let expected = format!("…{}x", "İ".repeat(40));
+        assert_eq!(build_snippet("", &text, "", "", &lower, "", "x"), expected);
+        assert_eq!(build_snippet("", "", &text, "", "", &lower, "x"), format!("[첨부 OCR] {expected}"));
     }
 
     #[test]

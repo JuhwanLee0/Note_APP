@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { deriveFolderPath } from '../database/frontmatterProps';
+import { deriveFolderPath, type FrontmatterProps } from '../database/frontmatterProps';
 import type { NoteDocument } from '../../types';
 
 const TRASH_STORAGE_KEY = 'linknote_trash_v1';
@@ -12,6 +12,8 @@ export interface TrashedNote {
   id: string;
   vaultId: string;
   originalNoteId: string;
+  localOnly?: boolean;
+  properties?: FrontmatterProps;
   title: string;
   filePath: string;
   folderPath: string;
@@ -39,12 +41,15 @@ function loadJson<T>(key: string, fallback: T): T {
   }
 }
 
-function saveJson<T>(key: string, value: T): void {
+function saveJson<T>(key: string, value: T, required = false): void {
   if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Ignore quota errors
+    if (required) {
+      throw new Error('휴지통을 저장할 수 없습니다. 기기 저장 공간을 확인해 주세요.');
+    }
+    // An optional snapshot must not block saving the original.
   }
 }
 
@@ -63,7 +68,7 @@ export function pruneExpiredTrash(items: TrashedNote[]): TrashedNote[] {
 interface TrashAndHistoryState {
   trash: TrashedNote[];
   versions: Record<string, NoteVersionSnapshot[]>;
-  moveToTrash: (vaultId: string, note: NoteDocument) => TrashedNote;
+  moveToTrash: (vaultId: string, note: NoteDocument, localOnly?: boolean, properties?: FrontmatterProps) => TrashedNote;
   removeFromTrash: (trashId: string) => void;
   emptyTrash: (vaultId: string) => void;
   getVaultTrash: (vaultId: string) => TrashedNote[];
@@ -79,11 +84,16 @@ export const useTrashAndHistoryStore = create<TrashAndHistoryState>((set, get) =
   trash: pruneExpiredTrash(loadJson<TrashedNote[]>(TRASH_STORAGE_KEY, [])),
   versions: loadJson<Record<string, NoteVersionSnapshot[]>>(HISTORY_STORAGE_KEY, {}),
 
-  moveToTrash: (vaultId, note) => {
+  moveToTrash: (vaultId, note, localOnly = false, properties) => {
     const entry: TrashedNote = {
       id: `trash-${crypto.randomUUID()}`,
       vaultId,
       originalNoteId: note.id,
+      localOnly,
+      properties: properties && {
+        status: properties.status, dueDate: properties.dueDate,
+        assignee: properties.assignee, tags: [...properties.tags],
+      },
       title: note.title,
       filePath: note.filePath,
       folderPath: deriveFolderPath(note.filePath),
@@ -91,7 +101,7 @@ export const useTrashAndHistoryStore = create<TrashAndHistoryState>((set, get) =
       deletedAt: Date.now(),
     };
     const next = pruneExpiredTrash([entry, ...get().trash]);
-    saveJson(TRASH_STORAGE_KEY, next);
+    saveJson(TRASH_STORAGE_KEY, next, true);
     set({ trash: next });
     return entry;
   },

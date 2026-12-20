@@ -1,3 +1,4 @@
+import { extractReferencedAssets } from '../features/sync/attachmentSync';
 import { assetBasename, attachmentDigest, listAssets, readAsset, storeAsset } from './attachmentStorage';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
@@ -878,6 +879,18 @@ const adapter = {
     const fileName = oldFilePath.split('/').pop() || '제목 없는 노트.md';
     const currentFolder = deriveFolderPath(oldFilePath);
 
+    // Links are relative to the note. Copy before moving, retaining the
+    // original for sibling notes. restoreAttachment refuses byte conflicts.
+    if (currentFolder !== cleanTarget && vaultId) {
+      const source = await adapter.readNote(oldFilePath);
+      const prefix = cleanTarget ? cleanTarget + '/' : '';
+      for (const link of extractReferencedAssets(source.content)) {
+        const from = (currentFolder ? currentFolder + '/' : '') + link;
+        const bytes = await adapter.readAttachmentBytes(from, vaultId);
+        await adapter.restoreAttachment(prefix + fileName, prefix + link, bytes, vaultId);
+      }
+    }
+
     if (isTauriEnv()) {
       // H-03 Fix: Use dedicated Rust move_note command that preserves exact UUID, frontmatter & backlinks
       return ipc.moveNote(oldFilePath, cleanTarget || null, vaultId);
@@ -908,8 +921,16 @@ const adapter = {
 
     const oldNoExt = oldFilePath.replace(/\.md$/i, '');
     const newNoExt = candidatePath.replace(/\.md$/i, '');
+    // Imported markdown without an embedded id would otherwise change
+    // identity on the next directory scan because its fallback id uses the path.
+    const split = splitFrontmatter(existing.rawContent);
+    const rawContent = split.lines.some(line => /^\s*linknote_id:/.test(line))
+      ? existing.rawContent
+      : ['---', 'linknote_id: "' + existing.id + '"', ...split.lines, '---', split.body].join('\n');
     const moved: StoredDemoNote = {
       ...existing,
+      rawContent,
+      contentHash: simpleHash(rawContent),
       filePath: candidatePath,
       updatedAt: Date.now(),
     };

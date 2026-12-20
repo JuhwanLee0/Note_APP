@@ -11,6 +11,7 @@ import { TemplateGalleryModal } from '../components/Modals/TemplateGalleryModal'
 import { TrashModal } from '../components/Modals/TrashModal';
 import { VersionHistoryModal } from '../components/Modals/VersionHistoryModal';
 import { WebClipperModal } from '../components/Modals/WebClipperModal';
+import { restoreTrashedNote } from '../features/history/restoreTrashedNote';
 import { restoreVaultBackup } from '../features/backup/googleDriveBackup';
 import { useFolderSyncStore } from '../features/sync/folderSyncStore';
 import { flushPendingEditorSave, useNoteStore } from '../stores/noteStore';
@@ -159,15 +160,7 @@ export function ModalHost({ navigation }: { navigation: Navigation }) {
         vaultId={vaultId ?? ''}
         onClose={() => setTrashOpen(false)}
         onRestore={async (item) => {
-          await flushPendingEditorSave();
-          if (!vaultId || item.vaultId !== vaultId || useNoteStore.getState().vaultId !== vaultId) {
-            throw new Error('복원 대상 Vault가 변경되었습니다.');
-          }
-          const cfg = useFolderSyncStore.getState().getFolderConfig(item.folderPath, vaultId);
-          if (cfg.syncMode !== 'local_only' && cfg.role === 'reader') {
-            throw new Error('원래 폴더가 읽기 전용입니다.');
-          }
-          await createNote(item.title, item.content, item.folderPath || null);
+          await restoreTrashedNote(item, vaultId);
           setViewMode('editor');
         }}
       />
