@@ -26,6 +26,6 @@ test('isolates remote bindings and keeps existing production worker name', () =>
 test('rejects missing secrets and disconnected D1 before deployment', () => {
   assert.throws(() => preflight('staging', env, () => '[]'), /AUTH_SECRET/);
   const run = (cmd) =>
-    ({ secret: '[{"name":"AUTH_SECRET"}]', deployments: '[{}]', d1: '[{"success":false}]' })[cmd];
+    ({ secret: '[{"name":"AUTH_SECRET"},{"name":"ADMIN_EMAILS"}]', deployments: '[{}]', d1: '[{"success":false}]' })[cmd];
   assert.throws(() => preflight('staging', env, run), /D1/);
 });

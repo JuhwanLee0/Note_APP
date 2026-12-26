@@ -344,6 +344,7 @@ export class FakeDurableObjectState {
         .sort(([a], [b]) => a.localeCompare(b));
       return new Map(entries);
     },
+    getAlarm: async () => this.alarmAt,
     setAlarm: async (scheduledTime: number) => {
       this.alarmAt = scheduledTime;
     },

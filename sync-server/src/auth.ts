@@ -3,6 +3,7 @@ import type { Role } from "./permissions";
 const encoder = new TextEncoder();
 
 export interface AuthPayload {
+  email?: string;
   sub: string;
   exp?: number;
   iat?: number;
@@ -118,7 +119,15 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export async function signToken(payload: AuthPayload, secret: string): Promise<string> {
-  const payloadPart = base64UrlEncode(encoder.encode(JSON.stringify({ ...payload, purpose: "session-v2" })));
+  return signPayload({ ...payload, purpose: "session-v2" }, secret);
+}
+
+export function signSignup(email: string, secret: string) {
+  return signPayload({ sub: email, purpose: "signup", exp: Math.floor(Date.now() / 1000) + 600 }, secret);
+}
+
+async function signPayload(payload: AuthPayload, secret: string) {
+  const payloadPart = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
   const signature = await hmacSha256(payloadPart, secret);
   return `${payloadPart}.${base64UrlEncode(signature)}`;
 }
@@ -128,6 +137,14 @@ export async function verifyToken(
   secret: string,
   nowSeconds: number = Math.floor(Date.now() / 1000),
 ): Promise<AuthPayload | null> {
+  return verifyPayload(token, secret, nowSeconds, "session-v2");
+}
+
+export function verifySignup(token: string, secret: string) {
+  return verifyPayload(token, secret, Math.floor(Date.now() / 1000), "signup");
+}
+
+async function verifyPayload(token: string, secret: string, nowSeconds: number, purpose: string): Promise<AuthPayload | null> {
   if (!secret) return null;
 
   const parts = token.split(".");
@@ -150,7 +167,7 @@ export async function verifyToken(
     const candidate = parsed as Partial<AuthPayload>;
     if (typeof candidate.sub !== "string" || candidate.sub.length === 0) return null;
     // Sessions minted before ownership verification must be renewed.
-    if (candidate.purpose !== "session-v2") return null;
+    if (candidate.purpose !== purpose) return null;
     if (candidate.exp !== undefined) {
       if (typeof candidate.exp !== "number" || !Number.isFinite(candidate.exp)) return null;
       if (candidate.exp <= nowSeconds) return null;

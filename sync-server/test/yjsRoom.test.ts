@@ -500,3 +500,44 @@ it("withholds failed writes from broadcasts and subsequent handshakes", async ()
     errors.mockRestore();
   }
 });
+
+it("stops suspended readers and writers on open sockets, including idle connections", async () => {
+  const ctx = new FakeDurableObjectState();
+  const idle = newConnection(ctx, "idle", "reader");
+  const reader = newConnection(ctx, "reader", "reader");
+  const writer = newConnection(ctx, "writer", "editor");
+  const active = newConnection(ctx, "active", "editor");
+  const suspended = new Set<string>();
+  const DB = {
+    prepare: () => ({ bind: (id: string) => ({ first: async () => suspended.has(id) ? {} : null }) }),
+  } as unknown as D1Database;
+  const room = new YjsRoom(ctx.asState(), { DB, ADMIN_EMAILS: "admin@gmail.com" });
+  await room.waitForReady();
+  expect(ctx.alarmAt).not.toBeNull();
+  suspended.add("idle").add("reader").add("writer");
+
+  const doc = new Y.Doc();
+  doc.getText("body").insert(0, "blocked update");
+  await sendUpdate(room, writer, Y.encodeStateAsUpdate(doc));
+  expect(writer.closed?.code).toBe(1008);
+  expect(active.sent).toHaveLength(0);
+
+  await sendStep1(room, reader, Y.encodeStateVector(new Y.Doc()));
+  expect(reader.closed?.code).toBe(1008);
+  expect(reader.sent).toHaveLength(0);
+
+  ctx.alarmAt = null;
+  await room.alarm();
+  expect(idle.closed?.code).toBe(1008);
+  expect(active.closed).toBeNull();
+  expect(ctx.alarmAt).not.toBeNull();
+  suspended.delete("writer");
+  suspended.add("passive");
+  const passive = newConnection(ctx, "passive", "reader");
+  const reconnected = newConnection(ctx, "writer", "editor");
+  await sendUpdate(room, reconnected, Y.encodeStateAsUpdate(doc));
+  expect(active.sent).toHaveLength(1);
+  expect(idle.sent).toHaveLength(0);
+  expect(passive.sent).toHaveLength(0);
+  expect(passive.closed?.code).toBe(1008);
+});

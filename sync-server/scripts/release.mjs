@@ -36,6 +36,8 @@ export function preflight(target, env, run) {
   const secrets = JSON.parse(run('secret', 'list', '--format', 'json'));
   if (!secrets.some((s) => s.name === 'AUTH_SECRET'))
     throw new Error('Missing Worker secret AUTH_SECRET');
+  if (!secrets.some((s) => s.name === 'ADMIN_EMAILS'))
+    throw new Error('Missing Worker secret ADMIN_EMAILS');
   if (secrets.some((s) => s.name === 'ALLOW_DEV_QUICK_LOGIN'))
     throw new Error('Remove development login secret');
   const suffix = target === 'production' ? '' : '-staging';
@@ -46,7 +48,7 @@ export function preflight(target, env, run) {
   if (!(deployments.deployments ?? deployments).length)
     throw new Error('LOGIN_MAILER has no deployments');
   const sql =
-    'SELECT 1 AS ready FROM spaces,space_members,folders,documents,published_pages,groups,group_members,invite_links,folder_group_permissions,login_challenges LIMIT 0';
+    'SELECT 1 AS ready FROM spaces,space_members,folders,documents,published_pages,groups,group_members,invite_links,folder_group_permissions,login_challenges,signup_invites,app_members,member_suspensions LIMIT 0';
   const db = JSON.parse(run('d1', 'execute', 'DB', '--remote', '--json', '--command', sql));
   if (db[0]?.success !== true) throw new Error('Remote D1 schema check failed');
 }

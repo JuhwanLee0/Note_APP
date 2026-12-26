@@ -28,7 +28,14 @@ export function useNavigation() {
   const [webClipperOpen, setWebClipperOpen] = useState(false);
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
-  const [accountOpen, setAccountOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(() => window.location.hash.startsWith('#signup=') || new URLSearchParams(location.search).has('invite'));
+  useEffect(() => {
+    const openSignup = () => {
+      if (window.location.hash.startsWith('#signup=')) setAccountOpen(true);
+    };
+    window.addEventListener('hashchange', openSignup);
+    return () => window.removeEventListener('hashchange', openSignup);
+  }, []);
   const [trashOpen, setTrashOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);

@@ -198,6 +198,13 @@ export async function upsertSpaceMember(
     .run();
 }
 
+export async function joinSpaceMember(db: D1Database, spaceId: string, userId: string, role: Role) {
+  await db.prepare(`
+    INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?)
+    ON CONFLICT(space_id, user_id) DO NOTHING
+  `).bind(spaceId, userId, role).run();
+}
+
 export async function listGroups(
   db: D1Database,
   spaceId: string,

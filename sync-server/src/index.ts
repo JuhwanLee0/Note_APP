@@ -1,3 +1,5 @@
+import { enroll, isMember, isSuspended, manageInvites, manageMembers, memberId, membershipConfigured } from "./membership";
+import { googleIdentity } from "./google";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
   attachmentDedupKey,
@@ -9,6 +11,8 @@ import {
   generateSixDigitCode,
   signEmailChallenge,
   signToken,
+  signSignup,
+  verifySignup,
   signWsTicket,
   verifyEmailChallenge,
   verifyToken,
@@ -26,6 +30,7 @@ import {
   getPublishedPage,
   getSpaceRole,
   listFolderGroupPermissions,
+  joinSpaceMember,
   listFolders,
   listGroups,
   registerDocument,
@@ -44,6 +49,13 @@ export interface Env {
   ATTACHMENTS_BUCKET: R2Bucket;
   DB: D1Database;
   AUTH_SECRET: string;
+  MEMBER_EMAILS?: string;
+  ADMIN_EMAILS?: string;
+  GOOGLE_WEB_ID?: string;
+  GOOGLE_WEB_SECRET?: string;
+  GOOGLE_WEB_REDIRECT?: string;
+  GOOGLE_DESKTOP_ID?: string;
+  GOOGLE_DESKTOP_SECRET?: string;
   MAX_ATTACHMENT_BYTES?: string;
   /** Must be explicitly `"true"` (local `.dev.vars`) to allow passwordless `/auth/quick-login`. */
   ALLOW_DEV_QUICK_LOGIN?: string;
@@ -87,6 +99,32 @@ export async function handleRequest(
         return segment;
       }
     });
+
+  if (url.pathname === "/auth/google" && request.method === "POST") {
+    if (!env.AUTH_SECRET || !(env.ADMIN_EMAILS || env.MEMBER_EMAILS)) return json({ error: "회원 설정을 확인해 주세요." }, 503);
+    const identity = await googleIdentity(request, env).catch(() => null);
+    if (!identity) return json({ error: "Google 인증 실패. Gmail 또는 Workspace 계정을 사용해 주세요." }, 401);
+    if (await isSuspended(env.DB, await memberId(identity.email))) return suspended();
+    if (!await isMember(env, identity.email)) {
+      if (!env.ADMIN_EMAILS) return memberDenied();
+      return json({
+        signupToken: await signSignup(identity.email, env.AUTH_SECRET),
+        email: identity.email, displayName: identity.name, drive: identity.drive,
+      }, 202, { "cache-control": "no-store" });
+    }
+    return provisionVerifiedUserSession(env, identity.email, identity.name, identity.drive);
+  }
+
+  if (url.pathname === "/auth/signup" && request.method === "POST") {
+    const body = await request.json<{ signupToken?: string; code?: string; displayName?: string }>().catch(() => null);
+    const proof = typeof body?.signupToken === "string" && await verifySignup(body.signupToken, env.AUTH_SECRET);
+    if (!proof || !env.ADMIN_EMAILS) return json({ error: "Google 인증이 만료되었습니다. 다시 로그인해 주세요." }, 401);
+    if (await isSuspended(env.DB, await memberId(proof.sub))) return suspended();
+    if (!await enroll(env, proof.sub, body?.code)) {
+      return json({ error: "초대 코드가 올바르지 않거나 만료·취소·소진되었습니다." }, 403);
+    }
+    return provisionVerifiedUserSession(env, proof.sub, body?.displayName);
+  }
 
   if (segments.length === 1 && segments[0] === "health" && request.method === "GET") {
     return json({ ok: true });
@@ -142,11 +180,13 @@ export async function handleRequest(
   // single-use `?ticket=` issued by `POST .../ws-ticket`.
   const bearerToken = extractBearerToken(request.headers.get("Authorization"));
   let authSub: string | null = null;
+  let authEmail = "";
   let ticketRole: Role | null = null;
 
   if (bearerToken) {
     const verified = await verifyToken(bearerToken, env.AUTH_SECRET);
-    if (verified) {
+    if (verified && (!membershipConfigured(env) || await isMember(env, verified.email ?? ""))) {
+      authEmail = verified.email ?? "";
       authSub = verified.sub;
     }
   } else if (isWsUpgrade && (isDocWsRoute || isManifestWsRoute)) {
@@ -175,6 +215,16 @@ export async function handleRequest(
     return json({ error: "unauthorized" }, 401, {
       "www-authenticate": "Bearer",
     });
+  }
+
+  if (membershipConfigured(env) && await isSuspended(env.DB, authSub)) return suspended();
+
+  if (segments.length === 1 && segments[0] === "members") {
+    return manageMembers(request, env, authEmail);
+  }
+
+  if (segments[0] === "signup-invites" && segments.length <= 2) {
+    return manageInvites(request, env, authEmail, segments[1]);
   }
 
   if (
@@ -728,13 +778,23 @@ function isDevQuickLoginEnabled(env: Env, request: Request): boolean {
     ["localhost", "127.0.0.1", "[::1]"].includes(new URL(request.url).hostname);
 }
 
+function suspended() {
+  return json({ error: "이용이 정지된 계정입니다. 선교회 관리자에게 문의해 주세요." }, 403);
+}
+
+function memberDenied() {
+  return json({ error: "처음 가입할 때는 Google 로그인 후 선교회 초대 코드를 입력해 주세요." }, 403);
+}
+
 async function provisionVerifiedUserSession(
   env: Env,
   email: string,
   rawDisplayName?: unknown,
+  drive?: { accessToken: string; expiresIn: number },
 ): Promise<Response> {
-  const emailHash = (await sha256Hex(new TextEncoder().encode(email))).slice(0, 12);
-  const userId = `user-${emailHash}`;
+  const userId = await memberId(email);
+  if (membershipConfigured(env) && await isSuspended(env.DB, userId)) return suspended();
+  const emailHash = userId.slice("user-".length);
   const personalSpaceId = `personal-${emailHash}`;
   const ownedTeamSpaceId = `team-${emailHash}`;
 
@@ -753,7 +813,7 @@ async function provisionVerifiedUserSession(
 
   const nowSec = Math.floor(Date.now() / 1000);
   const token = await signToken(
-    { sub: userId, iat: nowSec, exp: nowSec + 60 * 60 * 24 * 30 },
+    { sub: userId, email, iat: nowSec, exp: nowSec + 60 * 60 * 24 * 30 },
     env.AUTH_SECRET,
   );
 
@@ -767,7 +827,8 @@ async function provisionVerifiedUserSession(
     personalSpaceId,
     ownedTeamSpaceId,
     token,
-  });
+    drive,
+  }, 200, { "cache-control": "no-store" });
 }
 
 async function handleRequestEmailCode(request: Request, env: Env): Promise<Response> {
@@ -786,6 +847,8 @@ async function handleRequestEmailCode(request: Request, env: Env): Promise<Respo
   if (!env.AUTH_SECRET || (!local && !env.LOGIN_MAILER)) {
     return json({ error: "email verification unavailable" }, 503);
   }
+  if (!local && !await isMember(env, email)) return memberDenied();
+  if (membershipConfigured(env) && await isSuspended(env.DB, await memberId(email))) return suspended();
   const code = generateSixDigitCode();
   const { challengeToken, expiresAt } = await signEmailChallenge(
     { email, code },
@@ -851,6 +914,8 @@ async function handleVerifyEmailCode(request: Request, env: Env): Promise<Respon
 
   const emailHash = await sha256Hex(new TextEncoder().encode(email));
   const tokenHash = await sha256Hex(new TextEncoder().encode(challengeToken));
+  if (!isDevQuickLoginEnabled(env, request) && !await isMember(env, email)) return memberDenied();
+  if (membershipConfigured(env) && await isSuspended(env.DB, await memberId(email))) return suspended();
   const attempt = await env.DB.prepare(`
     UPDATE login_challenges SET attempts=attempts+1
     WHERE email_hash=? AND token_hash=? AND expires_at>? AND consumed=0 AND attempts<5
@@ -993,7 +1058,9 @@ async function handleCreateInvite(
     created_at: now,
   });
 
-  return json({ code, spaceId, groupId, role: inviteRole }, 201);
+  const url = env.GOOGLE_WEB_REDIRECT
+    ? new URL("/?invite=" + encodeURIComponent(code), env.GOOGLE_WEB_REDIRECT).href : undefined;
+  return json({ code, spaceId, groupId, role: inviteRole, url }, 201);
 }
 
 async function handleJoinInvite(
@@ -1012,7 +1079,7 @@ async function handleJoinInvite(
   if (invite.group_id && !(await listGroups(env.DB, invite.space_id)).some(group => group.id === invite.group_id)) {
     return json({ error: "group not found in space" }, 404);
   }
-  await upsertSpaceMember(env.DB, invite.space_id, userId, invite.role);
+  await joinSpaceMember(env.DB, invite.space_id, userId, invite.role);
   if (invite.group_id) {
     await addGroupMember(env.DB, invite.group_id, userId);
   }
@@ -1020,7 +1087,7 @@ async function handleJoinInvite(
     joined: true,
     spaceId: invite.space_id,
     groupId: invite.group_id,
-    role: invite.role,
+    role: await getSpaceRole(env.DB, invite.space_id, userId),
   });
 }
 

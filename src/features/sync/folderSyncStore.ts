@@ -1,3 +1,4 @@
+import { completeSignup, signInWithGoogle, type LoginSession, type PendingSignup } from './googleLogin';
 import { create } from 'zustand';
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import type { FolderSyncConfig, FolderSyncMode } from '../../types';
@@ -332,6 +333,8 @@ interface FolderSyncStore extends PersistedSyncState {
   isVaultAutoSyncEnabled: (vaultId?: string | null) => boolean;
   hydrateAuthToken: (serverUrl?: string) => Promise<void>;
   setAuthToken: (token: string) => Promise<void>;
+  googleLogin: (signup?: { pending: PendingSignup; code: string }) => Promise<PendingSignup | void>;
+  driveSession: { token: string; email: string; expiresAt: number } | null;
   requestLoginCode: (
     email: string
   ) => Promise<{ challengeToken: string; expiresAt: number; devCode?: string }>;
@@ -447,8 +450,57 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
     });
   };
 
+  const finishLogin = async (data: LoginSession) => {
+    const { userEmail: prevUserEmail, activeVaultId } = get();
+    const email = data.email;
+    const previousVaultEmail = activeVaultId ? get().lastSyncedEmailByVault[activeVaultId] ?? null : null;
+    if (prevUserEmail && prevUserEmail !== email) await get().logout();
+    await get().setAuthToken(data.token);
+    set({ driveSession: data.drive ? {
+      email, token: data.drive.accessToken, expiresAt: Date.now() + data.drive.expiresIn * 1000,
+    } : null });
+
+    const nextVaultAutoSync = { ...get().vaultAutoSync };
+    const nextLastEmails = { ...get().lastSyncedEmailByVault };
+    let nextPrimary = get().primarySyncedVaultId;
+    if (activeVaultId) {
+      nextVaultAutoSync[activeVaultId] = true;
+      nextLastEmails[activeVaultId] = email;
+      if (!nextPrimary) nextPrimary = activeVaultId;
+    }
+
+    const ownedTeam = data.ownedTeamSpaceId || `team-${data.personalSpaceId.replace(/^personal-/, '')}`;
+    const curDefaultSpace = get().defaultSpaceId;
+    const nextDefaultSpace =
+      !curDefaultSpace ||
+      curDefaultSpace === 'team-space' ||
+      (prevUserEmail && prevUserEmail !== email && curDefaultSpace.startsWith('team-'))
+        ? ownedTeam
+        : curDefaultSpace;
+
+    const patch = {
+      userEmail: email,
+      userName: data.displayName || email.split('@')[0],
+      personalSpaceId: data.personalSpaceId,
+      defaultSpaceId: nextDefaultSpace,
+      vaultAutoSync: nextVaultAutoSync,
+      lastSyncedEmailByVault: nextLastEmails,
+      primarySyncedVaultId: nextPrimary,
+    };
+    persistFrom(patch);
+    set({ ...patch, syncStatus: 'synced', pendingVaultSyncPrompt: null });
+    notifyAccountChange(email);
+
+    return {
+      personalSpaceId: data.personalSpaceId,
+      ownedTeamSpaceId: ownedTeam,
+      previousVaultEmail,
+    };
+  };
+
   return {
     ...initial,
+    driveSession: null,
     activeVaultId: null,
     authToken: '',
     syncStatus: 'offline',
@@ -489,22 +541,12 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
         const targetUrl = serverUrlOverride ?? get().serverUrl;
         try {
           const stored = await vaultAdapter.loadAuthToken(keychainAccountFor(targetUrl));
-          if (stored) {
+          if (stored && get().serverUrl === targetUrl && !get().authToken) {
             set({ authToken: stored });
             return;
           }
         } catch {
           // Keep current in-memory token if keychain is unavailable
-        }
-        // In web browser mode (where OS Keychain is unavailable), silently refresh
-        // the session token if the user already logged in with an email.
-        const email = get().userEmail;
-        if (email && !get().authToken) {
-          try {
-            await get().quickLogin(email, get().userName);
-          } catch {
-            // Offline — stay signed in locally without blocking
-          }
         }
       })();
       hydrateInFlight = run;
@@ -519,7 +561,7 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
 
     setAuthToken: async (token: string) => {
       const trimmed = token.trim();
-      set({ authToken: trimmed });
+      set({ authToken: trimmed, driveSession: null });
       const account = keychainAccountFor(get().serverUrl);
       try {
         if (trimmed) {
@@ -567,19 +609,8 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
         throw new Error('이메일과 6자리 인증 코드를 입력해 주세요.');
       }
 
-      // Tear down previous account state cleanly before switching users (M-08 & H-09)
-      const prevUserEmail = get().userEmail;
-      if (prevUserEmail && prevUserEmail !== email) {
-        await get().logout();
-      }
-
       const name = displayName?.trim() || email.split('@')[0];
       const base = get().serverUrl.trim().replace(/\/+$/, '');
-      const activeVaultId = get().activeVaultId;
-      const previousVaultEmail = activeVaultId
-        ? get().lastSyncedEmailByVault[activeVaultId] ?? null
-        : null;
-
       const res = await fetch(`${base}/auth/verify-code`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -601,50 +632,29 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
         throw new Error(msg);
       }
 
-      const data = (await res.json()) as {
-        personalSpaceId: string;
-        ownedTeamSpaceId?: string;
-        token: string;
-        displayName: string;
-      };
-      await get().setAuthToken(data.token);
+      const data = await res.json() as LoginSession;
+      return finishLogin({ ...data, email });
+    },
 
-      const nextVaultAutoSync = { ...get().vaultAutoSync };
-      const nextLastEmails = { ...get().lastSyncedEmailByVault };
-      let nextPrimary = get().primarySyncedVaultId;
-      if (activeVaultId) {
-        nextVaultAutoSync[activeVaultId] = true;
-        nextLastEmails[activeVaultId] = email;
-        if (!nextPrimary) nextPrimary = activeVaultId;
+    googleLogin: async (signup) => {
+      const { serverUrl, activeVaultId, userEmail, authToken } = get();
+      if (signup && (userEmail || authToken)) throw new Error('먼저 기존 계정에서 로그아웃해 주세요.');
+      const data = signup
+        ? await completeSignup(serverUrl, signup.pending, signup.code)
+        : await signInWithGoogle(serverUrl, userEmail);
+      const current = get();
+      if (current.serverUrl !== serverUrl || current.activeVaultId !== activeVaultId ||
+          current.userEmail !== userEmail || current.authToken !== authToken) {
+        throw new Error('로그인 중 계정 또는 보관함이 변경되었습니다.');
       }
-
-      const ownedTeam = data.ownedTeamSpaceId || `team-${data.personalSpaceId.replace(/^personal-/, '')}`;
-      const curDefaultSpace = get().defaultSpaceId;
-      const nextDefaultSpace =
-        !curDefaultSpace ||
-        curDefaultSpace === 'team-space' ||
-        (prevUserEmail && prevUserEmail !== email && curDefaultSpace.startsWith('team-'))
-          ? ownedTeam
-          : curDefaultSpace;
-
-      const patch = {
-        userEmail: email,
-        userName: data.displayName || name,
-        personalSpaceId: data.personalSpaceId,
-        defaultSpaceId: nextDefaultSpace,
-        vaultAutoSync: nextVaultAutoSync,
-        lastSyncedEmailByVault: nextLastEmails,
-        primarySyncedVaultId: nextPrimary,
-      };
-      persistFrom(patch);
-      set({ ...patch, syncStatus: 'synced', pendingVaultSyncPrompt: null });
-      notifyAccountChange(email);
-
-      return {
-        personalSpaceId: data.personalSpaceId,
-        ownedTeamSpaceId: ownedTeam,
-        previousVaultEmail,
-      };
+      if ('signupToken' in data) return data;
+      if (userEmail && authToken) {
+        if (!data.drive) throw new Error('백업하려면 Google Drive 접근에 동의해 주세요.');
+        set({ driveSession: { email: userEmail, token: data.drive.accessToken,
+          expiresAt: Date.now() + data.drive.expiresIn * 1000 } });
+      } else {
+        await finishLogin(data);
+      }
     },
 
     quickLogin: async (rawEmail, displayName) => {
@@ -809,39 +819,37 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
     createInviteLink: async ({ groupId, role }) => {
       const { serverUrl, defaultSpaceId, authToken, groups } = get();
       const groupName = groupId ? groups.find((g) => g.id === groupId)?.name ?? null : null;
-      let code = crypto.randomUUID().replace(/-/g, '').slice(0, 10);
-
-      if (authToken) {
-        try {
-          const base = serverUrl.trim().replace(/\/+$/, '');
-          const res = await fetch(`${base}/spaces/${encodeURIComponent(defaultSpaceId)}/invites`, {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              Authorization: `Bearer ${authToken}`,
-            },
-            body: JSON.stringify({ groupId, role }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { code: string };
-            code = data.code;
-          }
-        } catch {
-          // Local fallback
-        }
+      if (!authToken) throw new Error('초대를 만들려면 먼저 로그인해 주세요.');
+      const base = serverUrl.trim().replace(/\/+$/, '');
+      let response: Response;
+      try {
+        response = await fetch(`${base}/spaces/${encodeURIComponent(defaultSpaceId)}/invites`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: `Bearer ${authToken}` },
+          body: JSON.stringify({ groupId, role }),
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch {
+        throw new Error('서버에 연결하지 못해 초대를 만들 수 없습니다.');
       }
-
-      const origin =
-        typeof window !== 'undefined' && window.location.origin
-          ? window.location.origin
-          : serverUrl.replace(/\/+$/, '');
+      if (!response.ok) {
+        throw new Error(response.status === 403 ? '이 공간의 초대를 발급할 권한이 없습니다.' : '서버가 초대 발급을 거절했습니다.');
+      }
+      const { code, url } = await response.json() as { code?: string; url?: string };
+      if (!code) throw new Error('서버에서 초대 코드를 받지 못했습니다.');
+      if (get().serverUrl !== serverUrl || get().authToken !== authToken) {
+        throw new Error('계정 연결이 변경되었습니다. 초대를 다시 확인해 주세요.');
+      }
+      const webLink = typeof location !== 'undefined' && /^https?:$/.test(location.protocol) && !vaultAdapter.isTauri()
+        ? `${location.origin}/?invite=${encodeURIComponent(code)}`
+        : code;
       const record: InviteLinkRecord = {
         code,
         spaceId: defaultSpaceId,
         groupId,
         groupName,
         role,
-        url: `${origin}/?invite=${encodeURIComponent(code)}`,
+        url: url || webLink,
         createdAt: Date.now(),
       };
       const invites = [record, ...get().invites].slice(0, 20);
@@ -856,39 +864,35 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
       const code = match ? match[1] : trimmed;
       if (!code) throw new Error('초대 코드 또는 링크를 입력해 주세요.');
 
-      const { serverUrl, authToken, invites } = get();
-      if (authToken) {
-        try {
-          const base = serverUrl.trim().replace(/\/+$/, '');
-          const res = await fetch(`${base}/invites/${encodeURIComponent(code)}/join`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${authToken}` },
-          });
-          if (res.ok) {
-            const data = (await res.json()) as {
-              spaceId: string;
-              role: 'reader' | 'editor' | 'admin';
-            };
-            persistFrom({ defaultSpaceId: data.spaceId });
-            set({ defaultSpaceId: data.spaceId, syncStatus: 'synced' });
-            return { spaceId: data.spaceId, role: data.role };
-          }
-        } catch {
-          // Fallback to local invite lookup
-        }
+      const { serverUrl, authToken } = get();
+      if (!authToken) throw new Error('공동 공간에 합류하려면 먼저 로그인해 주세요.');
+      let response: Response;
+      try {
+        response = await fetch(`${serverUrl.trim().replace(/\/+$/, '')}/invites/${encodeURIComponent(code)}/join`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch {
+        throw new Error('서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.');
       }
-
-      const localInvite = invites.find((i) => i.code === code);
-      if (localInvite) {
-        persistFrom({ defaultSpaceId: localInvite.spaceId });
-        set({ defaultSpaceId: localInvite.spaceId });
-        return { spaceId: localInvite.spaceId, role: localInvite.role };
+      if (!response.ok) {
+        if (response.status === 404) throw new Error('공동 공간 초대를 찾을 수 없습니다.');
+        if (response.status === 410) throw new Error('공동 공간 초대가 만료되었습니다.');
+        if (response.status === 401) throw new Error('다시 로그인한 뒤 초대를 확인해 주세요.');
+        if (response.status === 403) throw new Error('이 계정으로 공동 공간에 합류할 수 없습니다.');
+        throw new Error('서버에서 초대를 확인하지 못했습니다. 다시 시도해 주세요.');
       }
-
-      const fallbackSpace = `shared-${code.slice(0, 8)}`;
-      persistFrom({ defaultSpaceId: fallbackSpace });
-      set({ defaultSpaceId: fallbackSpace });
-      return { spaceId: fallbackSpace, role: 'reader' };
+      const data = await response.json() as { spaceId?: string; role?: 'reader' | 'editor' | 'admin' };
+      if (!data.spaceId || !data.role || !(['reader', 'editor', 'admin'] as const).includes(data.role)) {
+        throw new Error('서버에서 유효한 공동 공간 정보를 받지 못했습니다.');
+      }
+      if (get().serverUrl !== serverUrl || get().authToken !== authToken) {
+        throw new Error('계정 연결이 변경되었습니다. 초대를 다시 확인해 주세요.');
+      }
+      persistFrom({ defaultSpaceId: data.spaceId });
+      set({ defaultSpaceId: data.spaceId, syncStatus: 'synced' });
+      return { spaceId: data.spaceId, role: data.role };
     },
 
     setFolderGroupRole: (folderPath, groupId, role) => {
@@ -1246,6 +1250,9 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
       const { authToken, ...nonSecretPatch } = patch;
       if (Object.keys(nonSecretPatch).length > 0) {
         persistFrom(nonSecretPatch);
+        if (patch.serverUrl !== undefined && patch.serverUrl !== get().serverUrl) {
+          set({ authToken: '', driveSession: null });
+        }
         set(nonSecretPatch);
         if (nonSecretPatch.serverUrl !== undefined && authToken === undefined) {
           void get().hydrateAuthToken(nonSecretPatch.serverUrl);

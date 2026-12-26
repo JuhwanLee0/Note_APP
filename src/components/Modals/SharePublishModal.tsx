@@ -22,9 +22,6 @@ function ShareForm({ note, onClose }: { note: NoteDocument; onClose: () => void 
     authToken,
     defaultSpaceId,
     personalSpaceId,
-    userEmail,
-    userName,
-    quickLogin,
   } = useFolderSyncStore();
   const [slug, setSlug] = useState('');
   const [publishedUrl, setPublishedUrl] = useState<string | null>(null);
@@ -46,14 +43,9 @@ function ShareForm({ note, onClose }: { note: NoteDocument; onClose: () => void 
 
     setPublishing(true);
     try {
-      let token = authToken.trim();
-      if (!token && userEmail) {
-        await quickLogin(userEmail, userName);
-        token = useFolderSyncStore.getState().authToken.trim();
-      }
-
+      const token = authToken.trim();
       if (!token) {
-        setError('먼저 좌측 하단의 "로그인 · 그룹 초대"에서 이메일로 로그인해 주세요.');
+        setError('먼저 좌측 하단의 "로그인 · 그룹 초대"에서 로그인해 주세요.');
         return;
       }
 

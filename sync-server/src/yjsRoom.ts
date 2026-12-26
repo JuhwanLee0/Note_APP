@@ -1,4 +1,6 @@
 import * as Y from "yjs";
+import { isSuspended, membershipConfigured } from "./membership";
+import type { Env } from "./index";
 import { isRole, type Role } from "./permissions";
 import {
   TAG_SYNC_STEP1,
@@ -13,6 +15,7 @@ const WAL_PREFIX = "wal:";
 const PERSIST_DELAY_MS = 500;
 const MAX_PERSIST_DELAY_MS = 2000;
 const MAX_PERSIST_RETRIES = 3;
+const MEMBER_CHECK_MS = 60_000;
 
 interface ConnectionState {
   userId: string;
@@ -23,6 +26,7 @@ interface ConnectionState {
 export class YjsRoom {
   private readonly ctx: DurableObjectState;
   private doc: Y.Doc;
+  private readonly membershipDb?: D1Database;
   private readonly ready: Promise<void>;
   private dirty = false;
   private firstDirtyAt: number | null = null;
@@ -30,11 +34,13 @@ export class YjsRoom {
   private walSeq = 0;
   private walKeys: string[] = [];
 
-  constructor(ctx: DurableObjectState, _env: unknown) {
+  constructor(ctx: DurableObjectState, env: Partial<Env>) {
     this.ctx = ctx;
     this.doc = new Y.Doc();
+    this.membershipDb = membershipConfigured(env) ? env.DB : undefined;
     this.ready = ctx.blockConcurrencyWhile(async () => {
       await this.loadSnapshot();
+      await this.scheduleMemberCheck();
     });
   }
 
@@ -60,6 +66,10 @@ export class YjsRoom {
       return new Response("Missing room identity", { status: 400 });
     }
 
+    if (this.membershipDb && await isSuspended(this.membershipDb, userId)) {
+      return new Response("Account suspended", { status: 403 });
+    }
+
     const state: ConnectionState = {
       userId,
       role: roleHeader,
@@ -71,6 +81,12 @@ export class YjsRoom {
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(state);
+    try {
+      await this.scheduleMemberCheck();
+    } catch {
+      server.close(1011, "membership checks unavailable");
+      return new Response("Membership checks unavailable", { status: 503 });
+    }
 
     // Issue 11 Fix: Separate read-only handshake so the server NEVER asks a
     // read-only client for SYNC_STEP2 writes (which would close the socket with 1008).
@@ -105,14 +121,15 @@ export class YjsRoom {
     const decoded = decodeMessage(message);
     if (!decoded) return;
 
+    const state = this.getConnectionState(ws);
+    if (!await this.checkMember(ws, state)) return;
     if (decoded.tag === TAG_SYNC_STEP1) {
       const update = Y.encodeStateAsUpdate(this.doc, decoded.payload);
       this.safeSend(ws, encodeMessage(TAG_SYNC_STEP2, update));
       return;
     }
 
-    const state = this.getConnectionState(ws);
-    if (!state || !state.canWrite) {
+    if (!state?.canWrite) {
       try {
         ws.close(1008, "read-only");
       } catch {
@@ -166,7 +183,7 @@ export class YjsRoom {
           }
           return;
         }
-        this.broadcastUpdate(appliedUpdate, ws);
+        await this.broadcastUpdate(appliedUpdate, ws);
         await this.scheduleCompaction();
       }
     }
@@ -197,6 +214,11 @@ export class YjsRoom {
     this.scheduledAlarmAt = null;
     if (this.dirty || this.walKeys.length > 0) {
       await this.persistSnapshotWithRetry();
+    }
+    if (this.membershipDb) {
+      const sockets = this.ctx.getWebSockets();
+      const active = await Promise.all(sockets.map(ws => this.checkMember(ws, this.getConnectionState(ws))));
+      if (active.some(Boolean)) await this.scheduleMemberCheck();
     }
   }
 
@@ -269,12 +291,29 @@ export class YjsRoom {
     }
   }
 
-  private broadcastUpdate(update: Uint8Array, origin: WebSocket): void {
-    const message = encodeMessage(TAG_UPDATE, update);
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws === origin) continue;
-      this.safeSend(ws, message);
+  private async scheduleMemberCheck(): Promise<void> {
+    if (!this.membershipDb || !this.ctx.getWebSockets().length) return;
+    const deadline = Date.now() + MEMBER_CHECK_MS;
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > deadline) await this.ctx.storage.setAlarm(deadline);
+  }
+
+  private async checkMember(ws: WebSocket, state: ConnectionState | null): Promise<boolean> {
+    if (!this.membershipDb) return true;
+    try {
+      if (state && !await isSuspended(this.membershipDb, state.userId)) return true;
+      ws.close(1008, "account suspended");
+    } catch {
+      try { ws.close(1011, "membership check failed"); } catch { /* already closed */ }
     }
+    return false;
+  }
+
+  private async broadcastUpdate(update: Uint8Array, origin: WebSocket): Promise<void> {
+    const message = encodeMessage(TAG_UPDATE, update);
+    await Promise.all(this.ctx.getWebSockets().filter(ws => ws !== origin).map(async ws => {
+      if (await this.checkMember(ws, this.getConnectionState(ws))) this.safeSend(ws, message);
+    }));
   }
 
   private async appendWalWithRetry(update: Uint8Array): Promise<boolean> {

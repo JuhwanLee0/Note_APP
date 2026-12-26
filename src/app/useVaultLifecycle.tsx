@@ -12,9 +12,7 @@ export function useVaultLifecycle(isOnline: boolean) {
       refreshChangedPaths: s.refreshChangedPaths,
     })),
   );
-  const { userEmail, joinInviteCode } = useFolderSyncStore(
-    useShallow((s) => ({ userEmail: s.userEmail, joinInviteCode: s.joinInviteCode })),
-  );
+  const userEmail = useFolderSyncStore(s => s.userEmail);
   // Reconnect active note WS when returning to this browser tab (Safari suspends background WS)
   useEffect(() => {
     const onVisibility = () => {
@@ -33,23 +31,6 @@ export function useVaultLifecycle(isOnline: boolean) {
     }
     wasOnlineRef.current = isOnline;
   }, [isOnline, userEmail]);
-  // Auto-handle ?invite=<code> links shared in group chats
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const inviteCode = params.get('invite');
-    if (inviteCode) {
-      void joinInviteCode(inviteCode)
-        .catch(() => {
-          useNoteStore.setState({ conflictMessage: '초대 링크를 확인하지 못했습니다.' });
-        })
-        .finally(() => {
-          params.delete('invite');
-          const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
-          window.history.replaceState({}, '', nextUrl);
-        });
-    }
-  }, [joinInviteCode]);
   useEffect(() => {
     initVault();
   }, [initVault]);

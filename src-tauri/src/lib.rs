@@ -1,4 +1,5 @@
 pub mod clipper;
+mod google;
 pub mod credentials;
 pub mod db;
 pub mod ocr;
@@ -300,6 +301,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
+            google::google_login,
             open_vault,
             list_notes,
             list_note_documents,

@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { signupCode, type PendingSignup } from '../../features/sync/googleLogin';
+import { SignupInvites } from './SignupInvites';
+import { MemberManagement } from './MemberManagement';
 import { Check, Copy, Link2, LogOut, Plus, UserCheck, Users, X } from 'lucide-react';
 import {
-  EmailVerificationRequiredError,
   useFolderSyncStore,
 } from '../../features/sync/folderSyncStore';
 import { useTemplateStore } from '../../features/templates/templateStore';
@@ -14,12 +16,14 @@ interface AccountModalProps {
 
 export function AccountModal({ open, onClose }: AccountModalProps) {
   const {
+    serverUrl,
     userEmail,
     userName,
     personalSpaceId,
     groups,
     invites,
-    quickLogin,
+    googleLogin,
+    authToken,
     requestLoginCode,
     verifyLoginCode,
     createGroup,
@@ -32,7 +36,7 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
   const [newGroupName, setNewGroupName] = useState('');
   const [inviteGroupId, setInviteGroupId] = useState<string>(groups[0]?.id ?? '');
   const [inviteRole, setInviteRole] = useState<'reader' | 'editor'>('reader');
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(() => new URLSearchParams(location.search).get('invite') ?? '');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -42,6 +46,27 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
   const adoptAnonymousTemplates = useTemplateStore(
     (s) => s.adoptAnonymousTemplatesIntoActiveAccount
   );
+
+  const [pending, setPending] = useState<PendingSignup | null>(null);
+  const [registrationCode, setRegistrationCode] = useState('');
+  useEffect(() => {
+    const readInvite = () => {
+      if (!location.hash.startsWith('#signup=')) return;
+      const code = signupCode(location.hash);
+      setRegistrationCode(code);
+      setFeedback(code ? '선교회 가입 초대를 받았습니다.' : '가입 링크를 확인해 주세요.');
+      queueMicrotask(() => {
+        if (location.hash.startsWith('#signup=')) history.replaceState(history.state, '', location.pathname + location.search);
+      });
+    };
+    readInvite();
+    window.addEventListener('hashchange', readInvite);
+    return () => window.removeEventListener('hashchange', readInvite);
+  }, []);
+  useEffect(() => {
+    if (authToken || !open) setPending(null);
+    if (authToken) setRegistrationCode('');
+  }, [authToken, open]);
 
   if (!open) return null;
 
@@ -90,37 +115,24 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
     }
   };
 
-  const handleLogin = async () => {
+  const handleGoogle = async () => {
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await quickLogin(emailInput, nameInput);
+      const proof = await googleLogin(pending ? { pending, code: registrationCode } : undefined);
+      if (proof) {
+        setPending(proof);
+        setFeedback('Google 인증 완료. 10분 안에 초대 코드로 가입을 완료해 주세요.');
+        return;
+      }
       void useNoteStore.getState().syncActiveManifests();
       const activeId = useNoteStore.getState().activeNoteId;
       if (activeId) useNoteStore.getState().selectNote(activeId);
-      const switchedNotice =
-        res.previousVaultEmail &&
-        res.previousVaultEmail !== emailInput.trim().toLowerCase()
-          ? ' (현재 Vault의 로컬 노트가 새 계정 개인 클라우드에 자동 동기화됩니다.)'
-          : '';
-      setFeedback(
-        res.mode === 'server'
-          ? `로그인 완료! 모든 폴더가 개인 클라우드(${res.personalSpaceId})와 자동 동기화됩니다.${switchedNotice}`
-          : `계정 등록 완료! 오프라인 저장 후 온라인 연결 시 자동 동기화됩니다.${switchedNotice}`
-      );
-    } catch (err) {
-      if (err instanceof EmailVerificationRequiredError) {
-        // Production server requires 6-digit OTP verification -> seamlessly start OTP flow
-        try {
-          const challenge = await requestLoginCode(emailInput);
-          setChallengeToken(challenge.challengeToken);
-          setFeedback('보안을 위해 이메일로 발송된 6자리 인증 코드를 입력해 주세요.');
-        } catch (otpErr) {
-          setFeedback(otpErr instanceof Error ? otpErr.message : err.message);
-        }
-      } else {
-        setFeedback(err instanceof Error ? err.message : '로그인에 실패했습니다.');
-      }
+      setFeedback(useFolderSyncStore.getState().driveSession
+        ? '로그인 완료 · 백업 메뉴에서 개인 Drive에 저장할 수 있습니다.'
+        : '로그인 완료 · Drive 백업을 사용하려면 백업 메뉴에서 권한을 허용해 주세요.');
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Google 로그인 실패');
     } finally {
       setBusy(false);
     }
@@ -149,7 +161,7 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
           <div className="flex items-center gap-2">
             <UserCheck className="h-4 w-4 text-[var(--accent)]" />
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              계정 · 개인 클라우드 · 팀 그룹 초대
+              {authToken ? '내 계정 · 그룹 초대' : '선교회 회원 가입 · 로그인'}
             </h2>
           </div>
           <button
@@ -164,16 +176,16 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
         {/* 1. One-Click Account Login */}
         <section className="mb-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4">
           <div className="mb-2 text-xs font-semibold text-[var(--text-primary)]">
-            1. 원클릭 로그인 (개인 클라우드 자동 생성)
+            {authToken ? '1. 내 계정' : '개인 공간 만들기 또는 로그인'}
           </div>
-          {userEmail ? (
+          {userEmail && authToken ? (
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-xs font-semibold text-[var(--text-primary)]">
                   {userName} ({userEmail})
                 </div>
                 <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                  개인 공간: {personalSpaceId} · OS 키체인 보호됨
+                  개인 공간: {personalSpaceId}
                 </div>
                 {anonymousTemplateCount > 0 && (
                   <button
@@ -202,14 +214,44 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
             </div>
           ) : (
             <>
+              {userEmail && (
+                <button type="button" disabled={busy} onClick={() => void useNoteStore.getState().handleSyncLogout()}
+                  className="mb-2 text-xs text-[var(--accent)]">
+                  {userEmail} 로그아웃 · 계정 변경
+                </button>
+              )}
               <p className="mb-2.5 text-[11px] text-[var(--text-secondary)]">
-                이메일만 입력하면 내 모든 노트가 로컬 .md로 저장되면서 동시에 내 모든 기기에 자동 동기화됩니다.
+                {joinCode && <>공동 공간 초대를 받았습니다. 로그인 후 합류해 주세요.<br /></>}
+                처음 가입할 때 Google 인증 후 선교회 초대 코드를 확인합니다. 가입하면 현재 보관함의 개인 동기화가 시작됩니다.
+              </p>
+              {(pending || registrationCode) && (
+                <label className="mb-3 block text-xs">
+                  {pending ? pending.email + ' · 가입 코드' : '초대 링크에서 가져온 가입 코드'}
+                  <input value={registrationCode} disabled={busy}
+                    onChange={event => setRegistrationCode(event.target.value)}
+                    placeholder="16자리 가입 코드 또는 링크"
+                    className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2" />
+                </label>
+              )}
+              <button type="button" disabled={busy} onClick={() => void handleGoogle()}
+                className="w-full rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+                {busy ? '확인 중…' : pending ? '초대 코드로 가입 완료' : 'Google 계정으로 계속하기'}
+              </button>
+              <p className="my-2 text-xs text-[var(--text-muted)]">
+                Drive 권한을 허용하면 같은 계정에 백업할 수 있습니다.
+              </p>
+              {pending ? (
+                <button type="button" disabled={busy} className="text-xs underline"
+                  onClick={() => { setPending(null); setFeedback(null); }}>Google 계정 다시 선택</button>
+              ) : (<>
+              <p className="mb-2 text-xs text-[var(--text-secondary)]">
+                기존 회원 이메일 로그인
               </p>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <input
                   type="email"
                   value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
+                  onChange={(e) => { setEmailInput(e.target.value); setChallengeToken(null); setOtpInput(''); }}
                   placeholder="이메일 주소 (예: user@example.com)"
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
@@ -225,18 +267,10 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void handleLogin()}
-                  className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                >
-                  {busy ? '연결 중...' : '이메일로 바로 시작'}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
                   onClick={() => void handleRequestOtp()}
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
-                  인증 코드로 로그인
+                  인증 코드 받기
                 </button>
               </div>
               {challengeToken && (
@@ -260,18 +294,21 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
                   </button>
                 </div>
               )}
+              </>)}
             </>
           )}
         </section>
 
-        {/* 2. Team Groups & Bulk Invite Links */}
+        {userEmail && authToken && (<>
+        <MemberManagement key={serverUrl + authToken} server={serverUrl} token={authToken} />
+        <SignupInvites key={serverUrl + userEmail} server={serverUrl} token={authToken} />
         <section className="mb-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
             <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>2. 그룹 관리 & 단톡방 초대 링크 (100명+ 일괄 관리)</span>
+            <span>2. 그룹 관리 · 초대 링크</span>
           </div>
           <p className="mb-3 text-[11px] text-[var(--text-secondary)]">
-            인원을 한 명씩 등록하지 않고, 그룹별 초대 링크 1개를 단톡방에 올리면 클릭만으로 자동 합류합니다.
+            선교회 회원으로 로그인한 뒤 초대 링크나 코드를 입력해 그룹에 참여할 수 있습니다.
           </p>
 
           {/* Create Group */}
@@ -322,12 +359,15 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
             <button
               type="button"
               onClick={async () => {
-                const inv = await createInviteLink({
-                  groupId: inviteGroupId || null,
-                  role: inviteRole,
-                });
-                await handleCopyInvite(inv.url, inv.code);
-                setFeedback('초대 링크가 생성되고 클립보드에 복사되었습니다.');
+                try {
+                  const inv = await createInviteLink({ groupId: inviteGroupId || null, role: inviteRole });
+                  setFeedback('공동 공간 초대를 발급했습니다.');
+                  await handleCopyInvite(inv.url, inv.code).catch(() => {
+                    setFeedback('초대를 발급했습니다. 표시된 링크 또는 코드를 직접 복사해 주세요.');
+                  });
+                } catch (error) {
+                  setFeedback(error instanceof Error ? error.message : '초대 발급에 실패했습니다.');
+                }
               }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
             >
@@ -391,9 +431,14 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
                   const activeId = useNoteStore.getState().activeNoteId;
                   if (activeId) useNoteStore.getState().selectNote(activeId);
                   setJoinCode('');
+                  const url = new URL(location.href);
+                  if (url.searchParams.has('invite')) {
+                    url.searchParams.delete('invite');
+                    history.replaceState(history.state, '', url);
+                  }
                   setFeedback(
                     `공유 공간(${res.spaceId})에 '${
-                      res.role === 'reader' ? '읽기 전용' : '편집 가능'
+                      res.role === 'admin' ? '관리자' : res.role === 'reader' ? '읽기 전용' : '편집 가능'
                     }' 권한으로 합류했습니다.`
                   );
                 } catch (err) {
@@ -406,6 +451,8 @@ export function AccountModal({ open, onClose }: AccountModalProps) {
             </button>
           </div>
         </section>
+
+        </>)}
 
         {feedback && (
           <div className="mb-3 rounded-lg bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent)]">

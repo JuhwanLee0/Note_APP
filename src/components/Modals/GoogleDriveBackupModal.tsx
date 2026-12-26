@@ -1,3 +1,5 @@
+import { deriveFolderPath } from '../../features/database/frontmatterProps';
+import { useFolderSyncStore } from '../../features/sync/folderSyncStore';
 import { useRef, useState } from 'react';
 import { Cloud, Download, HardDrive, Upload, X } from 'lucide-react';
 import {
@@ -31,7 +33,9 @@ export function GoogleDriveBackupModal({
   onRestoreBundle,
 }: GoogleDriveBackupModalProps) {
   const [config, setConfig] = useState<GoogleDriveBackupConfig>(() => loadBackupConfig());
-  const [accessTokenInput, setAccessTokenInput] = useState('');
+  const { userEmail, authToken, driveSession, googleLogin } = useFolderSyncStore();
+  const driveReady = !!authToken && driveSession && driveSession.email === userEmail &&
+    driveSession.expiresAt > Date.now() + 30000;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -44,24 +48,51 @@ export function GoogleDriveBackupModal({
     saveBackupConfig(next);
   };
 
-  const handleBackup = async (drive: boolean) => {
-    const token = accessTokenInput.trim();
-    if (drive && !token) {
-      setStatus('Google Drive OAuth 액세스 토큰을 입력하거나 파일 백업을 사용해 주세요.');
-      return;
+  const connectDrive = async () => {
+    setBusy(true);
+    setStatus(null);
+    try {
+      await googleLogin();
+      void useNoteStore.getState().syncActiveManifests();
+      setStatus(useFolderSyncStore.getState().driveSession
+        ? 'Drive 연결 완료. 아래에서 백업을 시작하세요.'
+        : 'Google Drive 권한이 필요합니다.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Google 로그인 실패');
+    } finally {
+      setBusy(false);
     }
+  };
+
+  const handleBackup = async (drive: boolean) => {
     setBusy(true);
     setStatus(null);
     try {
       await flushPendingEditorSave();
       const snapshot = useNoteStore.getState();
       if (!vaultId || vaultId !== snapshot.vaultId) throw new Error('백업 대상 Vault를 확인해 주세요.');
-      const bundle = await buildVaultBackupBundle(vaultPath, snapshot.notes, config.includeAttachments, vaultId);
+      const sync = useFolderSyncStore.getState();
+      const selected = drive ? snapshot.notes.filter(note => {
+        const folder = deriveFolderPath(note.filePath);
+        const cfg = sync.getFolderConfig(folder, vaultId);
+        if (cfg.syncMode !== 'cloud_private' || cfg.spaceId !== sync.personalSpaceId ||
+            sync.isNoteExcluded(note.id, vaultId)) return false;
+        const parts = folder.split('/');
+        return !parts.some((_, index) =>
+          sync.getFolderConfig(parts.slice(0, index + 1).join('/'), vaultId).syncMode === 'cloud_shared'
+        );
+      }) : snapshot.notes;
+      if (drive && !selected.length) throw new Error('백업할 개인 노트가 없습니다.');
+      const bundle = await buildVaultBackupBundle(vaultPath, selected, config.includeAttachments, vaultId);
       if (useNoteStore.getState().vaultId !== vaultId) throw new Error('백업 대상 Vault가 변경되었습니다.');
       const details = bundle.version === 2 && bundle.includeAttachments
         ? `첨부 원본 ${bundle.attachments.length}건` : '첨부 링크만 포함';
       if (drive) {
-        const uploaded = await uploadBundleToGoogleDrive(token, bundle);
+        if (!driveSession || driveSession !== useFolderSyncStore.getState().driveSession ||
+            driveSession.expiresAt <= Date.now() + 30000) {
+          throw new Error('Google 계정을 다시 연결해 주세요.');
+        }
+        const uploaded = await uploadBundleToGoogleDrive(driveSession.token, bundle);
         setStatus(`Google Drive에 ${uploaded.name} 저장 완료 · ${details}`);
       } else {
         downloadBackupBundleFile(bundle);
@@ -177,27 +208,27 @@ export function GoogleDriveBackupModal({
           <div className="mb-2 flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
               <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span>2. Google Drive 직접 업로드 (Drive API v3)</span>
+              <span>2. 개인 Google Drive 백업</span>
             </span>
 
           </div>
-          <div className="flex gap-2">
-            <input
-              type="password"
-              autoComplete="off"
-              value={accessTokenInput}
-              onChange={(e) => setAccessTokenInput(e.target.value)}
-              placeholder="Google OAuth Access Token (drive.file)"
-              className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleBackup(true)}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-            >
-              {busy ? '전송 중...' : '드라이브 백업'}
-            </button>
+          <p className="mb-2 text-xs text-[var(--text-secondary)]">
+            {authToken && userEmail ? userEmail : '계정 메뉴에서 먼저 로그인하세요.'}
+            <br />개인 공간에 동기화하는 노트만 저장합니다. 공유 폴더와 동기화 제외 노트는 건너뜁니다.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {userEmail && authToken && (
+              <button type="button" disabled={busy} onClick={() => void connectDrive()}
+                className="rounded-lg border border-[var(--border-hairline)] px-3 py-2 text-xs text-[var(--text-primary)]">
+                {driveReady ? 'Google 다시 연결' : 'Google Drive 연결'}
+              </button>
+            )}
+            {driveReady && (
+              <button type="button" disabled={busy} onClick={() => void handleBackup(true)}
+                className="rounded-lg bg-[var(--accent)] px-3 py-2 text-xs font-medium text-white">
+                {busy ? '처리 중…' : '내 Drive에 백업'}
+              </button>
+            )}
           </div>
           {config.lastBackupAt && (
             <div className="mt-2 text-[11px] text-[var(--text-muted)]">
