@@ -161,3 +161,61 @@ it('expands nested folders and creates children and notes in the clicked folder'
     vi.unstubAllGlobals();
   }
 });
+
+it('creates notes in the chosen kanban column and folder', async () => {
+  const { useFolderSyncStore, folderSyncStorageKey } = await import('../features/sync/folderSyncStore');
+  const { parseFrontmatterProps } = await import('../features/database/frontmatterProps');
+  const original = useNoteStore.getState();
+  const originalSync = useFolderSyncStore.getState();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const vaultId = 'kanban-create-test';
+  const createNote = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useNoteStore.setState({
+    vaultId, vaultReady: true, notes: [], selectedFolder: '회의록', activeNoteId: null,
+    folders: ['회의록', '자료/하위', '읽기 전용'], initVault: vi.fn(), createNote,
+  });
+  useFolderSyncStore.setState({
+    folders: {
+      [folderSyncStorageKey(vaultId, '읽기 전용')]: {
+        folderPath: '읽기 전용', folderId: 'read', syncMode: 'cloud_shared', spaceId: 'team',
+        role: 'reader', updatedAt: 1,
+      },
+    },
+  });
+  const clickLabel = async (label: string) => act(async () => {
+    host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click();
+  });
+  const dialog = () => document.body.querySelector('[role="dialog"]');
+  try {
+    await act(async () => root.render(<App />));
+    await act(async () => {
+      [...host.querySelectorAll('button')].find(b => b.title === '칸반' || b.textContent?.trim() === '칸반')!.click();
+    });
+    await clickLabel('진행중 상태로 새 노트 만들기');
+    expect(createNote).toHaveBeenCalledTimes(1);
+    expect(createNote.mock.calls[0][2]).toBe('회의록');
+    expect(parseFrontmatterProps(createNote.mock.calls[0][1]).status).toBe('진행중');
+    expect(dialog()).toBeNull();
+
+    act(() => useNoteStore.setState({ selectedFolder: null }));
+    await clickLabel('완료 상태로 새 노트 만들기');
+    expect(createNote).toHaveBeenCalledTimes(1);
+    const choices = [...dialog()!.querySelectorAll('button')];
+    expect(choices.map(button => button.textContent?.trim())).not.toContain('읽기 전용');
+    expect(choices.map(button => button.textContent?.trim())).toContain('자료');
+    await act(async () => choices.find(button => button.textContent?.trim() === '최상위 폴더')!.click());
+    expect(createNote).toHaveBeenCalledTimes(2);
+    expect(createNote.mock.calls[1][2]).toBeNull();
+    expect(parseFrontmatterProps(createNote.mock.calls[1][1]).status).toBe('완료');
+    expect(dialog()).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    useNoteStore.setState(original);
+    useFolderSyncStore.setState(originalSync);
+    vi.unstubAllGlobals();
+  }
+});

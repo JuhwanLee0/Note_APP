@@ -7,6 +7,8 @@ import { TableView } from '../components/Database/TableView';
 import { GraphView } from '../components/Graph/GraphView';
 import { HomeView } from '../components/Home/HomeView';
 import { BacklinksPanel } from '../components/Sidebar/BacklinksPanel';
+import { applyFrontmatterProps, type NoteStatus } from '../features/database/frontmatterProps';
+import { expandFolderPaths } from '../stores/vaultSyncHelpers';
 import { useFolderSyncStore } from '../features/sync/folderSyncStore';
 import { useTemplateStore } from '../features/templates/templateStore';
 import { useNoteStore } from '../stores/noteStore';
@@ -71,6 +73,21 @@ export function Workspace({ navigation }: { navigation: Navigation }) {
     if (!selectedFolder) return metadataRecords;
     return metadataRecords.filter((m) => m.folderPath === selectedFolder);
   }, [metadataRecords, selectedFolder]);
+
+  const folderPaths = useMemo(() => expandFolderPaths(folders).sort((a, b) => a.localeCompare(b, 'ko')), [folders]);
+  const canCreateInFolder = (folder: string | null) => {
+    if (!vaultReady || !vaultId) return false;
+    const config = getFolderConfig(folder ?? '', vaultId);
+    return config.syncMode === 'local_only' || config.role !== 'reader';
+  };
+
+  async function createKanbanNote(status: NoteStatus, folder: string | null) {
+    if (!(await flushBeforeTransition())) throw new Error('편집 중인 노트를 먼저 저장해 주세요.');
+    if (useNoteStore.getState().vaultId !== vaultId) throw new Error('보관함이 변경되었습니다.');
+    if (!canCreateInFolder(folder)) throw new Error('선택한 폴더에 새 노트를 만들 수 없습니다.');
+    const markdown = applyFrontmatterProps('# 새 노트\n\n', { status });
+    await createNote('새 노트', markdown, folder);
+  }
 
   const activeNote = notes.find((n) => n.id === activeNoteId) ?? null;
   return (
@@ -138,6 +155,9 @@ export function Workspace({ navigation }: { navigation: Navigation }) {
           />
         ) : viewMode === 'kanban' ? (
           <KanbanView
+            key={JSON.stringify([vaultId, selectedFolder])}
+            destinations={[null, ...folderPaths].filter(canCreateInFolder)}
+            onCreateNote={createKanbanNote}
             records={filteredMetadata}
             selectedFolder={selectedFolder}
             onSelectNote={(id) => {

@@ -22,7 +22,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { DeleteFolderModal } from '../components/Modals/DeleteFolderModal';
-import { folderInScope, noteInFolderScope } from '../stores/vaultSyncHelpers';
+import { expandFolderPaths, folderInScope, noteInFolderScope } from '../stores/vaultSyncHelpers';
 import { SwipeableNoteItem } from '../components/Sidebar/SwipeableNoteItem';
 import { deriveFolderPath } from '../features/database/frontmatterProps';
 import { useTrashAndHistoryStore } from '../features/history/trashAndHistoryStore';
@@ -120,13 +120,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
   }, [folderDraftParent]);
 
   const folderTree = useMemo(() => {
-    const paths = new Set<string>();
-    for (const path of folders) {
-      const parts = path.split('/').filter(Boolean);
-      for (let index = 1; index <= parts.length; index++) {
-        paths.add(parts.slice(0, index).join('/'));
-      }
-    }
+    const paths = expandFolderPaths(folders);
     const children = new Map<string, string[]>();
     for (const path of paths) {
       const parent = path.slice(0, Math.max(0, path.lastIndexOf('/')));
@@ -192,7 +186,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
     }
     if (parent && isReadOnlyFolder(parent)) return;
     const path = parent ? `${parent}/${parts[0]}` : parts.join('/');
-    if (folderTree.paths.has(path)) {
+    if (folderTree.paths.includes(path)) {
       setFolderError('같은 이름의 폴더가 이미 있습니다.');
       return;
     }
@@ -621,7 +615,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
         <DeleteFolderModal
           folder={folderToDelete.path}
           noteCount={notes.filter(note => noteInFolderScope(note.filePath, folderToDelete.path)).length}
-          subfolderCount={[...folderTree.paths].filter(path => path !== folderToDelete.path && folderInScope(path, folderToDelete.path)).length}
+          subfolderCount={folderTree.paths.filter(path => path !== folderToDelete.path && folderInScope(path, folderToDelete.path)).length}
           onDelete={() => deleteFolder(folderToDelete.path)}
           onClose={() => setFolderToDelete(null)}
         />

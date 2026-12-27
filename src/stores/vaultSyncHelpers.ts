@@ -50,6 +50,17 @@ export function mergeFoldersWithCustom(vaultId: string, derivedFolders: string[]
   return Array.from(merged).sort((a, b) => a.localeCompare(b, 'ko'));
 }
 
+export function expandFolderPaths(folders: string[]): string[] {
+  const paths = new Set<string>();
+  for (const folder of folders) {
+    const parts = folder.split('/').filter(Boolean);
+    for (let index = 1; index <= parts.length; index++) {
+      paths.add(parts.slice(0, index).join('/'));
+    }
+  }
+  return [...paths];
+}
+
 export function noteInFolderScope(noteFilePath: string, targetFolderPath: string): boolean {
   return folderInScope(deriveFolderPath(noteFilePath), targetFolderPath);
 }

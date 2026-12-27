@@ -1,14 +1,17 @@
 import { useState } from 'react';
-import { Calendar, FileText, User } from 'lucide-react';
+import { Calendar, FileText, Plus, User } from 'lucide-react';
 import {
   NOTE_STATUSES,
   type NoteMetadataRecord,
   type NoteStatus,
 } from '../../features/database/frontmatterProps';
+import { KanbanFolderPicker } from './KanbanFolderPicker';
 
 interface KanbanViewProps {
   records: NoteMetadataRecord[];
   selectedFolder: string | null;
+  destinations: (string | null)[];
+  onCreateNote: (status: NoteStatus, folder: string | null) => Promise<void>;
   onSelectNote: (noteId: string) => void;
   onUpdateStatus: (noteId: string, status: NoteStatus) => void;
 }
@@ -34,11 +37,38 @@ const COL_BADGE_STYLE: Record<NoteStatus, React.CSSProperties> = {
 export function KanbanView({
   records,
   selectedFolder,
+  destinations,
+  onCreateNote,
   onSelectNote,
   onUpdateStatus,
 }: KanbanViewProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [hoverCol, setHoverCol] = useState<NoteStatus | null>(null);
+
+  const [pickerStatus, setPickerStatus] = useState<NoteStatus | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const canCreate = selectedFolder === null ? destinations.length > 0 : destinations.includes(selectedFolder);
+
+  async function create(status: NoteStatus, folder: string | null) {
+    if (creating || !destinations.includes(folder)) return;
+    setCreating(true);
+    setCreateError('');
+    try {
+      await onCreateNote(status, folder);
+      setPickerStatus(null);
+    } catch (error) {
+      setCreateError(error instanceof Error ? error.message : '새 노트를 만들지 못했습니다.');
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  function startCreate(status: NoteStatus) {
+    setCreateError('');
+    if (selectedFolder === null) setPickerStatus(status);
+    else void create(status, selectedFolder);
+  }
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] px-8 py-6">
@@ -49,6 +79,7 @@ export function KanbanView({
         <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
           카드를 드래그하면 해당 노트의 상태가 로컬 `.md`와 동기화 세션에 즉시 반영됩니다.
         </p>
+        {!pickerStatus && createError && <p role="alert" className="mt-2 text-xs text-[var(--danger-fg)]">{createError}</p>}
       </div>
 
       <div className="grid flex-1 grid-cols-3 gap-4 overflow-hidden">
@@ -78,12 +109,21 @@ export function KanbanView({
               }`}
             >
               <div className="mb-3 flex items-center justify-between px-1">
-                <span
-                  style={COL_BADGE_STYLE[status]}
-                  className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold"
-                >
-                  {status}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    style={COL_BADGE_STYLE[status]}
+                    className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold"
+                  >
+                    {status}
+                  </span>
+                  <button type="button" disabled={!canCreate || creating}
+                    aria-label={`${status} 상태로 새 노트 만들기`}
+                    title={canCreate ? `${status} 상태로 새 노트 만들기` : '새 노트를 만들 수 있는 폴더를 선택해 주세요'}
+                    onClick={() => startCreate(status)}
+                    className="rounded-md p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)] disabled:opacity-40">
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
                 <span className="text-xs font-medium text-[var(--text-muted)]">
                   {colItems.length}
                 </span>
@@ -149,6 +189,16 @@ export function KanbanView({
           );
         })}
       </div>
+      {pickerStatus && (
+        <KanbanFolderPicker
+          status={pickerStatus}
+          destinations={destinations}
+          busy={creating}
+          error={createError}
+          onChoose={folder => void create(pickerStatus, folder)}
+          onClose={() => setPickerStatus(null)}
+        />
+      )}
     </div>
   );
 }
