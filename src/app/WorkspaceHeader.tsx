@@ -11,6 +11,7 @@ import {
   Share2,
   Sun,
   Table2,
+  Users,
   WifiOff,
 } from 'lucide-react';
 import { useMemo } from 'react';
@@ -179,6 +180,16 @@ export function WorkspaceHeader({ navigation }: { navigation: Navigation }) {
               <span className="hidden sm:inline">오프라인 저장 중</span>
             </span>
           )}
+
+          <button
+            type="button"
+            onClick={() => openSyncModal(targetSyncFolder)}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--accent-soft)] px-2 py-1 text-xs font-medium text-[var(--accent)] hover:bg-[var(--bg-subtle)]"
+            title={`팀 공유 설정 · ${targetSyncFolder || '(루트)'}`}
+          >
+            <Users className="h-3.5 w-3.5" aria-hidden="true" />
+            팀 공유
+          </button>
 
           {activeNote && (
             <>

@@ -29,14 +29,15 @@ export function loadCustomFolders(vaultId: string): string[] {
   }
 }
 
-export function saveCustomFolders(vaultId: string, folders: string[]): void {
-  memoryCustomFolders.set(vaultId, folders);
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(`${CUSTOM_FOLDERS_PREFIX}${vaultId}`, JSON.stringify(folders));
-  } catch {
-    // ignore storage quota errors for optional empty-folder list
+export function saveCustomFolders(vaultId: string, folders: string[], requirePersistence = false): void {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(`${CUSTOM_FOLDERS_PREFIX}${vaultId}`, JSON.stringify(folders));
+    } catch {
+      if (requirePersistence) throw new Error('폴더 목록을 저장하지 못했습니다.');
+    }
   }
+  memoryCustomFolders.set(vaultId, folders);
 }
 
 export function mergeFoldersWithCustom(vaultId: string, derivedFolders: string[]): string[] {
@@ -50,13 +51,17 @@ export function mergeFoldersWithCustom(vaultId: string, derivedFolders: string[]
 }
 
 export function noteInFolderScope(noteFilePath: string, targetFolderPath: string): boolean {
-  const noteFolder = normalizeFolderPath(deriveFolderPath(noteFilePath));
+  return folderInScope(deriveFolderPath(noteFilePath), targetFolderPath);
+}
+
+export function folderInScope(folderPath: string, targetFolderPath: string): boolean {
+  const folder = normalizeFolderPath(folderPath);
   const target = normalizeFolderPath(targetFolderPath);
   if (!target) {
     // Root ('') only matches root-level notes, never named subfolders.
-    return noteFolder === '';
+    return folder === '';
   }
-  return noteFolder === target || noteFolder.startsWith(`${target}/`);
+  return folder === target || folder.startsWith(`${target}/`);
 }
 
 export function applySecondaryVaultSyncGuard(vaultId: string, rootPath: string): void {

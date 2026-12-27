@@ -383,15 +383,6 @@ interface FolderSyncStore extends PersistedSyncState {
   isFolderExcludedByAncestor: (folderPath: string, vaultId?: string | null) => string | null;
   getExcludedFolderPaths: (vaultId?: string | null) => string[];
   setFolderExcluded: (folderPath: string, excluded: boolean, vaultId?: string | null) => void;
-  shareFolderWithTeam: (
-    folderPath: string,
-    enabled: boolean,
-    options?: {
-      vaultId?: string | null;
-      spaceId?: string | null;
-      role?: 'reader' | 'editor' | 'admin';
-    }
-  ) => void;
   applyRemoteSharedPolicies: (vaultId: string, policies: ManifestFolderPolicy[]) => boolean;
   setFolderSyncMode: (
     folderPath: string,
@@ -1097,33 +1088,6 @@ export const useFolderSyncStore = create<FolderSyncStore>((set, get) => {
           folderId: norm || 'root',
           role: 'editor',
           excluded: true,
-          excludedByAncestor: null,
-          updatedAt: Date.now(),
-        };
-      } else {
-        delete folders[key];
-      }
-
-      persistFrom({ folders });
-      set({ folders });
-    },
-
-    shareFolderWithTeam: (folderPath, enabled, options) => {
-      const vaultId = options?.vaultId !== undefined ? options.vaultId : get().activeVaultId;
-      if (!vaultId) return;
-      const norm = normalizeFolderPath(folderPath);
-      const key = folderSyncStorageKey(vaultId, norm);
-      const folders = { ...get().folders };
-
-      if (enabled) {
-        const prev = get().folders[key];
-        folders[key] = {
-          folderPath: norm,
-          syncMode: 'cloud_shared',
-          spaceId: options?.spaceId ?? prev?.spaceId ?? get().defaultSpaceId,
-          folderId: prev?.folderId ?? (norm || 'root'),
-          role: options?.role ?? prev?.role ?? 'editor',
-          excluded: false,
           excludedByAncestor: null,
           updatedAt: Date.now(),
         };

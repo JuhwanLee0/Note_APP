@@ -172,3 +172,48 @@ it('does not move the note or publish a deletion when destination bytes conflict
   expect(spaces.getSession(spaceId)?.getEntry(doc.id)?.deletedAt).toBeNull();
   expect(Array.from(await vaultAdapter.readAttachmentBytes('next/' + asset.markdownLink, vaultId))).toEqual([6]);
 });
+
+it('deletes a folder subtree and keeps its notes restorable', async () => {
+  const { s, vaultId } = await setup('folder-trash');
+  s.createFolder('archive/empty');
+  const parent = await s.createNote('first', 'parent content', 'archive');
+  const child = await s.createNote('second', 'child content', 'archive/2026');
+  const sibling = await s.createNote('keep', 'separate', 'archive-old');
+  s.setSelectedFolder('archive/2026');
+
+  await s.deleteFolder('archive');
+  expect(notes.getState().folders).toEqual(expect.arrayContaining(['archive-old', 'team']));
+  expect(notes.getState().folders.some(path => path === 'archive' || path.startsWith('archive/'))).toBe(false);
+  expect(notes.getState().selectedFolder).toBeNull();
+  expect(notes.getState().notes).toContainEqual(sibling);
+
+  const trash = history.getState().getVaultTrash(vaultId);
+  expect(trash.map(item => item.originalNoteId)).toEqual(expect.arrayContaining([parent.id, child.id]));
+  const restored = await restoreTrashedNote(trash.find(item => item.originalNoteId === child.id)!, vaultId);
+  expect(restored).toMatchObject({ filePath: 'archive/2026/second.md', content: 'child content' });
+});
+
+it('blocks a folder deletion before moving notes when a descendant is read-only', async () => {
+  const { s, doc, vaultId } = await setup('folder-trash-reader');
+  s.createFolder('team/restricted');
+  sync.getState().setFolderSyncMode('team/restricted', 'cloud_shared', { spaceId: 'restricted', role: 'reader' });
+
+  await expect(s.deleteFolder('team')).rejects.toThrow('읽기 전용');
+  expect(await vaultAdapter.readNote(doc.filePath)).toEqual(doc);
+  expect(history.getState().getVaultTrash(vaultId)).toHaveLength(0);
+});
+
+it('stops a folder deletion when the trash cannot be saved and leaves its folders in place', async () => {
+  const { s, doc, vaultId } = await setup('folder-trash-quota');
+  s.createFolder('team/empty');
+  const original = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    if (key === 'linknote_trash_v1') throw new Error('quota');
+    original.call(this, key, value);
+  });
+
+  await expect(s.deleteFolder('team')).rejects.toThrow('휴지통을 저장할 수 없습니다');
+  expect(await vaultAdapter.readNote(doc.filePath)).toEqual(doc);
+  expect(notes.getState().folders).toContain('team/empty');
+  expect(history.getState().getVaultTrash(vaultId)).toHaveLength(0);
+});

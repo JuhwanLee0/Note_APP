@@ -15,7 +15,7 @@ import {
   registerLogoutCleanup,
   useFolderSyncStore,
 } from '../features/sync/folderSyncStore';
-import { useTrashAndHistoryStore } from '../features/history/trashAndHistoryStore';
+import { MAX_TRASH_ITEMS_PER_VAULT, useTrashAndHistoryStore } from '../features/history/trashAndHistoryStore';
 import {
   ensureRemoteFolderOnServer,
   spaceManifestManager,
@@ -48,6 +48,7 @@ import {
   applySecondaryVaultSyncGuard,
   buildManifestRecord,
   buildRemoteMetadataDiff,
+  folderInScope,
   loadCustomFolders,
   mergeFoldersWithCustom,
   noteInFolderScope,
@@ -119,6 +120,7 @@ interface NoteState {
   refreshChangedPaths: (paths: string[]) => Promise<void>;
   chooseVaultFolder: () => Promise<void>;
   createFolder: (folderName: string) => string | null;
+  deleteFolder: (folderPath: string) => Promise<void>;
   moveNoteToFolder: (noteId: string, targetFolderPath: string | null) => Promise<void>;
   setSelectedFolder: (folderPath: string | null) => void;
   clearConflict: () => void;
@@ -129,7 +131,7 @@ interface NoteState {
     folderPath?: string | null,
     localOnly?: boolean
   ) => Promise<NoteDocument>;
-  deleteNote: (noteId: string) => Promise<void>;
+  deleteNote: (noteId: string, expectedFilePath?: string) => Promise<void>;
   saveNoteContent: (noteId: string, content: string, title?: string) => Promise<void>;
   updateActiveContent: (content: string, title?: string) => Promise<void>;
   updateMetadata: (
@@ -169,10 +171,9 @@ interface NoteState {
   removeCloudCopiesForFolder: (
     folderPath: string
   ) => Promise<{ removedCount: number; syncedToServer: boolean }>;
-  toggleFolderTeamShare: (
+  setFolderCloudMode: (
     folderPath: string,
-    shared: boolean,
-    options?: { spaceId?: string; role?: 'reader' | 'editor' | 'admin' }
+    mode: 'cloud_private' | 'cloud_shared'
   ) => Promise<void>;
   reconnectSyncNow: () => Promise<void>;
   handleSyncLogout: () => Promise<void>;
@@ -497,6 +498,69 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     return clean;
   },
 
+  deleteFolder: async (folderPath) => {
+    const { vaultId, folders, notes } = get();
+    const epoch = vaultSwitchEpoch;
+    const path = normalizeFolderPath(folderPath);
+    if (!vaultId || !path) throw new Error('삭제할 폴더를 확인해 주세요.');
+
+    const scope = (candidate: string) => folderInScope(candidate, path);
+    const targets = notes.filter(note => noteInFolderScope(note.filePath, path));
+    const targetFolders = folders.filter(scope);
+    if (!targets.length && !targetFolders.length) throw new Error('폴더를 찾을 수 없습니다.');
+
+    const sync = useFolderSyncStore.getState();
+    const containsReadOnlyFolder = [path, ...targetFolders].some(folder => {
+      const config = sync.getFolderConfig(folder, vaultId);
+      return config.syncMode !== 'local_only' && config.role === 'reader';
+    });
+    if (containsReadOnlyFolder || targets.some(note => isNoteSyncedReadOnly(vaultId, note))) {
+      throw new Error('읽기 전용 폴더나 노트가 있어 삭제할 수 없습니다.');
+    }
+
+    const trashCount = useTrashAndHistoryStore.getState().getVaultTrash(vaultId).length;
+    if (targets.length && targets.length + trashCount > MAX_TRASH_ITEMS_PER_VAULT) {
+      throw new Error('휴지통에 모든 노트를 보관할 공간이 없습니다. 휴지통에서 필요한 노트를 먼저 복원해 주세요.');
+    }
+
+    let removed = 0;
+    const checkVault = () => {
+      if (get().vaultId !== vaultId || vaultSwitchEpoch !== epoch) {
+        throw new Error('보관함이 변경되었습니다.');
+      }
+    };
+
+    try {
+      for (const note of targets) {
+        checkVault();
+        const current = get().notes.find(candidate => candidate.id === note.id);
+        if (!current) continue;
+        if (current.filePath !== note.filePath) throw new Error('노트 위치가 변경되었습니다.');
+        await get().deleteNote(note.id, note.filePath);
+        checkVault();
+        if (get().notes.some(candidate => candidate.id === note.id)) {
+          throw new Error(get().conflictMessage || '노트를 휴지통으로 보내지 못했습니다.');
+        }
+        removed++;
+      }
+      checkVault();
+      if (get().notes.some(note => noteInFolderScope(note.filePath, path))) {
+        throw new Error('폴더에 새 노트가 추가되었습니다.');
+      }
+      saveCustomFolders(vaultId, loadCustomFolders(vaultId).filter(folder => !scope(folder)), true);
+      const current = get();
+      set({
+        folders: current.folders.filter(folder => !scope(folder)),
+        selectedFolder: current.selectedFolder && scope(current.selectedFolder)
+          ? null
+          : current.selectedFolder,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '폴더를 삭제하지 못했습니다.';
+      throw new Error(removed ? `노트 ${removed}개를 휴지통으로 보낸 뒤 중단했습니다. ${message}` : message);
+    }
+  },
+
   moveNoteToFolder: async (noteId: string, targetFolderPath: string | null) => {
     const { notes, vaultId } = get();
     const initialTarget = notes.find((n) => n.id === noteId);
@@ -614,8 +678,9 @@ export const useNoteStore = create<NoteState>((set, get) => ({
 
   setSelectedFolder: (folderPath: string | null) => set({ selectedFolder: folderPath }),
 
-  deleteNote: async (noteId: string) => {
+  deleteNote: async (noteId, expectedFilePath) => {
     const initialState = get();
+    const initialEpoch = vaultSwitchEpoch;
     const initialTarget = initialState.notes.find((n) => n.id === noteId);
     if (!initialTarget || !initialState.vaultId) return;
 
@@ -634,7 +699,15 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     // M-02 Fix: Re-read `notes` AFTER flushing so the latest flushed content is preserved in Trash!
     const { notes, vaultId, activeNoteId } = get();
     const target = notes.find((n) => n.id === noteId);
-    if (!target || !vaultId) return;
+    if (!target || !vaultId || vaultId !== initialState.vaultId || vaultSwitchEpoch !== initialEpoch) return;
+    if (expectedFilePath !== undefined && target.filePath !== expectedFilePath) {
+      set({ conflictMessage: '노트 위치가 변경되어 삭제를 중단했습니다.' });
+      return;
+    }
+    if (isNoteSyncedReadOnly(vaultId, target)) {
+      set({ conflictMessage: READ_ONLY_NOTE_MESSAGE });
+      return;
+    }
 
     const folderPath = deriveFolderPath(target.filePath);
     const syncStore = useFolderSyncStore.getState();
@@ -1663,29 +1736,40 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     }
   },
 
-  toggleFolderTeamShare: async (folderPath, shared, options) => {
+  setFolderCloudMode: async (folderPath, mode) => {
     const { vaultId } = get();
     if (!vaultId) return;
 
     const ok = await tryFlushEditorBeforeTransition((conflictMessage) =>
       set({ isSaving: false, conflictMessage })
     );
-    if (!ok) return;
-
-    const { notes, activeNoteId } = get();
-    const norm = normalizeFolderPath(folderPath);
-    const affectedNotes = notes.filter(
-      (n) => normalizeFolderPath(deriveFolderPath(n.filePath)) === norm
-    );
-    for (const note of affectedNotes) {
-      syncManager.disconnectNote(vaultId, note.id);
-    }
+    if (!ok || get().vaultId !== vaultId) return;
 
     const syncStore = useFolderSyncStore.getState();
-    syncStore.shareFolderWithTeam(norm, shared, {
+    const { personalSpaceId, defaultSpaceId, authToken } = syncStore;
+    const norm = normalizeFolderPath(folderPath);
+    if (!authToken || !personalSpaceId) throw new Error('먼저 로그인해 주세요.');
+    if (syncStore.isFolderExcludedByAncestor(norm, vaultId) !== null) {
+      throw new Error('상위 폴더의 로컬 저장 설정을 먼저 변경해 주세요.');
+    }
+
+    const shared = mode === 'cloud_shared';
+    const spaceId = shared ? defaultSpaceId : personalSpaceId;
+    if (shared && (!spaceId || spaceId === personalSpaceId || spaceId === 'team-space')) {
+      throw new Error('계정 메뉴에서 팀 공간에 먼저 연결해 주세요.');
+    }
+
+    const { notes, activeNoteId } = get();
+    const affectedNotes = notes.filter(note => noteInFolderScope(note.filePath, norm));
+    for (const note of affectedNotes) {
+      syncManager.disconnectNote(vaultId, note.id);
+      manifestSyncedHashes.delete(`${vaultId}:${note.id}`);
+    }
+
+    syncStore.setFolderSyncMode(norm, mode, {
       vaultId,
-      spaceId: options?.spaceId,
-      role: options?.role,
+      spaceId,
+      role: shared ? 'editor' : 'admin',
     });
 
     const latestSync = useFolderSyncStore.getState();
@@ -1693,8 +1777,8 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       const nextCfg = latestSync.getFolderConfig(norm, vaultId);
       spaceManifestManager.getOrCreateSession(latestSync.personalSpaceId).upsertFolderPolicy({
         folderPath: norm,
-        syncMode: shared ? 'cloud_shared' : 'cloud_private',
-        spaceId: shared ? nextCfg.spaceId : latestSync.personalSpaceId,
+        syncMode: mode,
+        spaceId: nextCfg.spaceId,
         updatedAt: Date.now(),
       });
     }
@@ -1702,7 +1786,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     await get().syncActiveManifests();
     if (activeNoteId) {
       const active = get().notes.find((n) => n.id === activeNoteId);
-      if (active && normalizeFolderPath(deriveFolderPath(active.filePath)) === norm) {
+      if (get().vaultId === vaultId && active && noteInFolderScope(active.filePath, norm)) {
         get().selectNote(activeNoteId);
       }
     }

@@ -66,6 +66,40 @@ describe('Auto-sync default & data-safety invariants (T-01 ~ T-09)', () => {
     expect(store.isFolderSynced('아이디어/2026', vaultId)).toBe(true);
   });
 
+  it('switches one folder between local, personal and team storage', async () => {
+    const notes = useNoteStore.getState();
+    await notes.initVault('/tmp/folder-storage-options');
+    const vaultId = useNoteStore.getState().vaultId!;
+    const sync = useFolderSyncStore.getState();
+    useFolderSyncStore.setState({
+      userEmail: 'storage@example.com',
+      authToken: 'test-session',
+      personalSpaceId: 'personal-storage',
+      defaultSpaceId: 'team-storage',
+    });
+    sync.setVaultAutoSync(vaultId, false);
+
+    await notes.toggleFolderExcluded('회의록', true);
+    expect(sync.getFolderConfig('회의록', vaultId).syncMode).toBe('local_only');
+
+    await notes.setFolderCloudMode('회의록', 'cloud_private');
+    expect(sync.getFolderConfig('회의록', vaultId)).toMatchObject({
+      syncMode: 'cloud_private', spaceId: 'personal-storage', excluded: false,
+    });
+    expect(sync.getFolderConfig('개인', vaultId).syncMode).toBe('local_only');
+
+    await notes.setFolderCloudMode('회의록', 'cloud_shared');
+    expect(sync.getFolderConfig('회의록', vaultId)).toMatchObject({
+      syncMode: 'cloud_shared', spaceId: 'team-storage',
+    });
+
+    await notes.toggleFolderExcluded('회의록', true);
+    await expect(notes.setFolderCloudMode('회의록/하위', 'cloud_private')).rejects.toThrow('상위 폴더');
+    expect(sync.getFolderConfig('회의록', vaultId)).toMatchObject({
+      syncMode: 'local_only', previousSpaceId: 'team-storage',
+    });
+  });
+
   it('[T-04] inherits ancestor folder exclusion to subfolders while keeping root exclusion isolated', async () => {
     await useNoteStore.getState().initVault('/tmp/auto-sync-t04');
     const vaultId = useNoteStore.getState().vaultId!;

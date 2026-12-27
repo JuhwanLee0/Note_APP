@@ -4,6 +4,7 @@ import type { NoteDocument } from '../../types';
 
 const TRASH_STORAGE_KEY = 'linknote_trash_v1';
 const HISTORY_STORAGE_KEY = 'linknote_version_history_v1';
+export const MAX_TRASH_ITEMS_PER_VAULT = 100;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_VERSIONS_PER_NOTE = 25;
 const AUTO_SNAPSHOT_INTERVAL_MS = 60_000;
@@ -59,7 +60,7 @@ export function pruneExpiredTrash(items: TrashedNote[]): TrashedNote[] {
   // moveToTrash prepends new entries, preserving order for equal timestamps.
   return items.filter((item) => {
     const count = counts.get(item.vaultId) ?? 0;
-    if (item.deletedAt < cutoff || count >= 100) return false;
+    if (item.deletedAt < cutoff || count >= MAX_TRASH_ITEMS_PER_VAULT) return false;
     counts.set(item.vaultId, count + 1);
     return true;
   });
