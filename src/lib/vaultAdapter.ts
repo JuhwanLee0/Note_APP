@@ -1,3 +1,4 @@
+import { replaceLeadingTitleHeading } from '../features/database/leadingTitleHeading';
 import { extractReferencedAssets } from '../features/sync/attachmentSync';
 import { assetBasename, attachmentDigest, listAssets, readAsset, storeAsset } from './attachmentStorage';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -742,7 +743,8 @@ const adapter = {
       throw new Error(`이미 존재하는 파일입니다: ${newFilePath}`);
     }
 
-    const nextRaw = applyFrontmatterProps(oldNote.rawContent, { title: cleanTitle });
+    const nextBody = replaceLeadingTitleHeading(splitFrontmatter(oldNote.rawContent).body, oldNote.title, cleanTitle);
+    const nextRaw = mergePreservingFrontmatter(oldNote.rawContent, nextBody, cleanTitle).raw;
     const updatedTarget: StoredDemoNote = {
       ...oldNote,
       filePath: newFilePath,

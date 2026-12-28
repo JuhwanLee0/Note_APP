@@ -28,7 +28,7 @@ export function BacklinksPanel({
   const unlinkedMentions = findUnlinkedMentions(activeNote, allNotes);
 
   return (
-    <aside className="flex w-[272px] shrink-0 flex-col overflow-y-auto border-l border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4 py-4">
+    <aside className="flex w-full shrink-0 lg:w-[272px] flex-col overflow-y-auto border-l border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4 py-4">
       <div className="mb-5 flex items-center justify-between">
         <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
           연결된 노트

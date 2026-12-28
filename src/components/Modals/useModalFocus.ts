@@ -22,11 +22,11 @@ export function useModalFocus(open: boolean, onClose: () => void) {
     }
     if (event.key !== 'Tab') return;
     const controls = event.currentTarget.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), a[href]'
+      'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]'
     );
     const first = controls[0];
     const last = controls[controls.length - 1];
-    if (event.target === (event.shiftKey ? first : last)) {
+    if (first && (event.target === event.currentTarget || event.target === (event.shiftKey ? first : last))) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     }

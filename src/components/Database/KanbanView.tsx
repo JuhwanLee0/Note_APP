@@ -71,7 +71,7 @@ export function KanbanView({
   }
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] px-8 py-6">
+    <div className="flex flex-1 flex-col min-h-0 overflow-hidden bg-[var(--bg-canvas)] px-3 py-4 sm:px-6 sm:py-6">
       <div className="mb-5">
         <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
           칸반 보드 · {selectedFolder ? selectedFolder : '전체 폴더'}
@@ -82,7 +82,7 @@ export function KanbanView({
         {!pickerStatus && createError && <p role="alert" className="mt-2 text-xs text-[var(--danger-fg)]">{createError}</p>}
       </div>
 
-      <div className="grid flex-1 grid-cols-3 gap-4 overflow-hidden">
+      <div className="grid min-h-0 flex-1 grid-cols-[repeat(3,minmax(12rem,1fr))] gap-2 overflow-x-auto sm:gap-4">
         {NOTE_STATUSES.map((status) => {
           const colItems = records.filter((r) => r.status === status);
           const isOver = hoverCol === status;

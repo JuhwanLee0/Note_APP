@@ -2,6 +2,7 @@ import { useTemplateStore } from '../features/templates/templateStore';
 import {
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   FilePlus2,
   Folder,
   FolderOpen,
@@ -17,10 +18,12 @@ import {
   Trash2,
   UserCheck,
   Users,
+  X,
   Zap,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
+import { ActionPanel, PanelAction } from '../components/Modals/ActionPanel';
 import { DeleteFolderModal } from '../components/Modals/DeleteFolderModal';
 import { expandFolderPaths, folderInScope, noteInFolderScope } from '../stores/vaultSyncHelpers';
 import { SwipeableNoteItem } from '../components/Sidebar/SwipeableNoteItem';
@@ -29,9 +32,11 @@ import { useTrashAndHistoryStore } from '../features/history/trashAndHistoryStor
 import { useFolderSyncStore } from '../features/sync/folderSyncStore';
 import { isTauriEnv } from '../lib/vaultAdapter';
 import { useNoteStore } from '../stores/noteStore';
-import type { Navigation } from './useNavigation';
+import type { Navigation, ViewMode } from './useNavigation';
 export function Sidebar({ navigation }: { navigation: Navigation }) {
   const {
+    layout,
+    isOnline,
     handleSelectNote,
     flushBeforeTransition,
     switchViewMode,
@@ -54,6 +59,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
     folders,
     selectedFolder,
     activeNoteId,
+    isSaving,
     chooseVaultFolder,
     createFolder,
     deleteFolder,
@@ -70,6 +76,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
       folders: s.folders,
       selectedFolder: s.selectedFolder,
       activeNoteId: s.activeNoteId,
+      isSaving: s.isSaving,
       chooseVaultFolder: s.chooseVaultFolder,
       createFolder: s.createFolder,
       deleteFolder: s.deleteFolder,
@@ -80,7 +87,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
       setQuickOpenVisible: s.setQuickOpenVisible,
     })),
   );
-  const { userEmail, userName, getFolderConfig, isNoteExcluded, openSyncModal } =
+  const { userEmail, userName, getFolderConfig, isNoteExcluded, openSyncModal, syncStatus, conflicts } =
     useFolderSyncStore(
       useShallow((s) => ({
         userEmail: s.userEmail,
@@ -88,9 +95,12 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
         getFolderConfig: s.getFolderConfig,
         isNoteExcluded: s.isNoteExcluded,
         openSyncModal: s.openSyncModal,
+        syncStatus: s.syncStatus,
+        conflicts: s.conflicts,
       })),
     );
   const [folderDraftParent, setFolderDraftParent] = useState<string | null | undefined>();
+  const [folderMenu, setFolderMenu] = useState<string | null>(null);
   const [folderToDelete, setFolderToDelete] = useState<{ path: string; vaultId: string } | null>(null);
   const [newFolderDraft, setNewFolderDraft] = useState('');
   const [folderError, setFolderError] = useState('');
@@ -103,6 +113,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
     setCollapsedFolders(new Set());
     setFolderDraftParent(undefined);
     setFolderToDelete(null);
+    setFolderMenu(null);
     setNewFolderDraft('');
     setFolderError('');
     setDragOverFolder(null);
@@ -118,6 +129,17 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
   }, [folderDraftParent]);
+
+  useEffect(() => {
+    if (layout !== 'tablet') return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented && event.key === 'Escape' && !document.querySelector('[aria-modal="true"]')) {
+        setLeftSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', dismiss);
+    return () => window.removeEventListener('keydown', dismiss);
+  }, [layout, setLeftSidebarOpen]);
 
   const folderTree = useMemo(() => {
     const paths = expandFolderPaths(folders);
@@ -160,6 +182,18 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
   useFolderSyncStore(
     useShallow((s) => [s.folders, s.excludedNoteIds, s.vaultAutoSync, s.personalSpaceId]),
   );
+  const syncLabel = conflicts.length || syncStatus === 'conflict'
+    ? '동기화 충돌 확인'
+    : !isOnline || !userEmail || syncStatus === 'offline'
+      ? '오프라인 저장'
+      : syncStatus === 'connecting' ? '동기화 중' : '동기화됨';
+
+  async function createSidebarNote() {
+    if (!(await flushBeforeTransition())) return;
+    await createNote('새 노트');
+    setViewMode('editor');
+  }
+
   const isReadOnlyFolder = (path: string) => {
     const config = getFolderConfig(path, vaultId);
     return config.syncMode !== 'local_only' && config.role === 'reader';
@@ -292,7 +326,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
             const noteId = event.dataTransfer.getData('application/x-linknote-note-id') || event.dataTransfer.getData('text/plain');
             if (noteId) void moveNoteToFolder(noteId, folder);
           }}
-          className={`flex min-w-0 items-center rounded-md border ${
+          className={`folder-row flex min-w-0 items-center rounded-md border ${
             isDropTarget ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-transparent'
           }`}
         >
@@ -327,29 +361,10 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
             <span className="min-w-0 flex-1 truncate">{name}</span>
             <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{folderCounts.get(folder) ?? 0}</span>
           </button>
-          <button type="button" data-folder-create onClick={() => startFolderDraft(folder)}
-            disabled={readOnly || !vaultId} className={actionStyle}
-            aria-label={`${folder}에 하위 폴더 만들기`} title={readOnly ? '읽기 전용 폴더' : '하위 폴더 만들기'}>
-            <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />
-          </button>
-          <button type="button" onClick={() => void createNoteInFolder(folder)}
-            disabled={readOnly || !vaultId || creatingNote} className={actionStyle}
-            aria-label={`${folder}에 새 노트 만들기`} title={readOnly ? '읽기 전용 폴더' : '이 폴더에 새 노트 만들기'}>
-            <FilePlus2 aria-hidden="true" className="h-3.5 w-3.5" />
-          </button>
-          <button type="button" onClick={() => openSyncModal(folder)} className={actionStyle}
-            aria-label={`${folder} 설정`} title="폴더 공유 · 동기화 설정">
-            <Settings2 aria-hidden="true" className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            disabled={readOnly || !vaultId}
-            onClick={() => { if (vaultId) setFolderToDelete({ path: folder, vaultId }); }}
-            className={`${actionStyle} hover:text-[var(--danger-fg)]`}
-            aria-label={`${folder} 폴더 삭제`}
-            title={readOnly ? '읽기 전용 폴더' : '폴더 삭제'}
-          >
-            <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+          <button type="button" onClick={() => setFolderMenu(folder)}
+            className={`folder-menu-trigger touch-target ${actionStyle}`}
+            aria-haspopup="dialog" aria-label={`${folder} 폴더 작업`} title="폴더 작업">
+            <Ellipsis aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
         {renderFolderDraft(folder, depth + 1)}
@@ -361,7 +376,11 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
   }
 
   return (
-    <aside className="fixed inset-y-0 left-0 z-40 flex w-[248px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-3 py-3 shadow-lg md:static md:z-auto md:shadow-none">
+    <aside className={`linknote-sidebar flex min-h-0 shrink-0 flex-col bg-[var(--bg-sidebar)] px-3 py-2 ${
+      layout === 'mobile' ? 'w-full' : layout === 'tablet'
+        ? 'fixed left-0 z-40 w-[min(22rem,88vw)] border-r border-[var(--border-hairline)] shadow-lg'
+        : 'w-[256px] border-r border-[var(--border-hairline)]'
+    }`}>
       {/* Brand + Primary CTA */}
       <div className="mb-3 flex items-center justify-between gap-2 px-1">
         <button
@@ -377,39 +396,37 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
             LinkNote
           </span>
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            void (async () => {
-              if (!(await flushBeforeTransition())) return;
-              setViewMode('editor');
-              await createNote('새 노트');
-            })();
-          }}
-          className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
-          title={isTauriEnv() ? '새 노트 만들기 (Cmd+N)' : '새 노트 만들기 (Option+N)'}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>새 노트</span>
-        </button>
+        {layout !== 'mobile' && (
+          <button type="button" onClick={() => void createSidebarNote()}
+            className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+            title={isTauriEnv() ? '새 노트 만들기 (Cmd+N)' : '새 노트 만들기 (Option+N)'}>
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" /> 새 노트
+          </button>
+        )}
+        {layout === 'tablet' && (
+          <button type="button" onClick={() => setLeftSidebarOpen(false)} aria-label="목록 닫기"
+            className="touch-target shrink-0 rounded-md hover:bg-[var(--bg-subtle)]"><X aria-hidden="true" className="size-4" /></button>
+        )}
       </div>
 
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
       {/* Vault Selector */}
       <button
         type="button"
         onClick={() => chooseVaultFolder()}
-        className="mb-2 flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+        className="mb-1 flex min-h-11 w-full items-center gap-2 rounded-md px-2.5 text-left text-sm font-semibold hover:bg-[var(--bg-subtle)]"
         title="로컬 Vault 폴더 변경"
       >
         <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-        <span className="truncate">{vaultPath}</span>
+        <span className="min-w-0 flex-1 truncate">{vaultPath}</span>
+        <ChevronDown className="size-4 shrink-0" aria-hidden="true" />
       </button>
 
       {/* Quick Open Search */}
       <button
         type="button"
         onClick={() => setQuickOpenVisible(true)}
-        className="mb-3 flex items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
+        className="mb-2 flex min-h-11 w-full items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
       >
         <span className="flex items-center gap-2">
           <Search className="h-3.5 w-3.5" />
@@ -419,6 +436,20 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
           ⌘K
         </kbd>
       </button>
+
+      <label className="mb-3 flex min-h-11 items-center gap-2 px-2 text-xs text-[var(--text-secondary)]">
+        <span className="shrink-0">보기</span>
+        <select aria-label="보기 선택" value={viewMode}
+          onChange={event => void switchViewMode(event.target.value as ViewMode)}
+          className="min-h-10 min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2">
+          <option value="home">홈</option>
+          <option value="editor">에디터</option>
+          <option value="table">표</option>
+          <option value="kanban">칸반</option>
+          <option value="calendar">캘린더</option>
+          <option value="graph">그래프</option>
+        </select>
+      </label>
 
       {/* Quick Actions */}
       <div className="mb-4 space-y-0.5">
@@ -528,7 +559,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
             </span>
             <span className="text-[11px] text-[var(--text-muted)]">{notes.length}</span>
           </button>
-          <ul className="max-h-[35dvh] overflow-y-auto">
+          <ul>
             {(folderTree.children.get('') ?? []).map(folder => renderFolder(folder, 0))}
           </ul>
         </div>
@@ -539,7 +570,7 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
         <span>노트</span>
         <span>{filteredNotes.length}</span>
       </div>
-      <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+      <div className="space-y-0.5">
         {filteredNotes.map((n) => {
           const noteFolder = deriveFolderPath(n.filePath);
           const localOnly = Boolean(
@@ -554,20 +585,17 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
               note={n}
               isActive={n.id === activeNoteId}
               isLocalOnly={localOnly}
-              onSelect={() => {
-                void handleSelectNote(n.id, true);
-                if (typeof window !== 'undefined' && window.innerWidth < 768) {
-                  setLeftSidebarOpen(false);
-                }
-              }}
+              onSelect={() => void handleSelectNote(n.id, true)}
               onDelete={() => void deleteNote(n.id)}
             />
           );
         })}
       </div>
 
+      </div>
+
       {/* Sidebar Footer: Account, Google Drive Backup, Trash */}
-      <div className="mt-2 space-y-0.5 border-t border-[var(--border-hairline)] pt-2">
+      <div className={`mt-2 shrink-0 space-y-0.5 border-t border-[var(--border-hairline)] pt-2 ${layout === 'mobile' ? 'pr-16' : ''}`}>
         <button
           type="button"
           onClick={() => setAccountOpen(true)}
@@ -585,7 +613,10 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
           className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
         >
           <HardDrive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          <span>구글 드라이브 백업</span>
+          <span className="min-w-0">
+            <span className="block">구글 드라이브 백업</span>
+            <span role="status" className="block text-[11px] text-[var(--text-muted)]">● {isSaving ? '저장 중…' : syncLabel}</span>
+          </span>
         </button>
         <button
           type="button"
@@ -611,6 +642,27 @@ export function Sidebar({ navigation }: { navigation: Navigation }) {
           )}
         </button>
       </div>
+      {layout === 'mobile' && (
+        <button type="button" aria-label="새 노트" onClick={() => void createSidebarNote()}
+          className="fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,calc(env(safe-area-inset-bottom)+0.5rem))] z-20 inline-flex size-14 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow-lg">
+          <Plus aria-hidden="true" className="size-6" />
+        </button>
+      )}
+      {folderMenu && (
+        <ActionPanel title={folderMenu} onClose={() => setFolderMenu(null)}>
+          <PanelAction disabled={!vaultId || isReadOnlyFolder(folderMenu)} onClick={() => { setFolderMenu(null); startFolderDraft(folderMenu); }}>
+            <FolderPlus aria-hidden="true" className="size-4" /> 하위 폴더 만들기
+          </PanelAction>
+          <PanelAction disabled={!vaultId || isReadOnlyFolder(folderMenu) || creatingNote} onClick={() => {
+            setFolderMenu(null); void createNoteInFolder(folderMenu);
+          }}><FilePlus2 aria-hidden="true" className="size-4" /> 새 노트 만들기</PanelAction>
+          <PanelAction onClick={() => { setFolderMenu(null); openSyncModal(folderMenu); }}>폴더 공유 · 동기화 설정</PanelAction>
+          <PanelAction destructive disabled={!vaultId || isReadOnlyFolder(folderMenu)} onClick={() => {
+            if (vaultId) setFolderToDelete({ path: folderMenu, vaultId });
+            setFolderMenu(null);
+          }}><Trash2 aria-hidden="true" className="size-4" /> 폴더 삭제</PanelAction>
+        </ActionPanel>
+      )}
       {folderToDelete && folderToDelete.vaultId === vaultId && (
         <DeleteFolderModal
           folder={folderToDelete.path}

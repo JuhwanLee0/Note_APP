@@ -4,7 +4,6 @@ import StarterKit from '@tiptap/starter-kit';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import Placeholder from '@tiptap/extension-placeholder';
-import Link from '@tiptap/extension-link';
 import { Markdown } from 'tiptap-markdown';
 import {
   Bold,
@@ -20,7 +19,6 @@ import {
   List,
   Minus,
   Paperclip,
-  Plus,
   Quote,
   Search,
   Strikethrough,
@@ -32,6 +30,9 @@ import {
 } from './WikiLinkExtension';
 import { AttachmentImage, readEditorAsset } from './AttachmentImage';
 import { renderTemplate, type NoteTemplate } from '../../features/templates/templateEngine';
+import { splitLeadingTitleHeading, joinLeadingTitleHeading } from '../../features/database/leadingTitleHeading';
+import { useVisualViewport } from '../../lib/useVisualViewport';
+import { KeyboardToolbar } from './KeyboardToolbar';
 import { vaultAdapter } from '../../lib/vaultAdapter';
 import { useNoteStore } from '../../stores/noteStore';
 import type { NoteDocument } from '../../types';
@@ -41,7 +42,7 @@ interface NoteEditorProps {
   allNotes: NoteDocument[];
   templates: NoteTemplate[];
   readOnly?: boolean;
-  onSaveMarkdown: (markdown: string, noteId: string) => Promise<void> | void;
+  onSaveMarkdown: (markdown: string, noteId: string, originalTitle: string) => Promise<void> | void;
   onClickWikiLink: (targetText: string) => void;
   onRegisterFlush?: (flusher: (() => Promise<void>) | null) => void;
 }
@@ -51,7 +52,7 @@ interface SlashCommandItem {
   label: string;
   description: string;
   keywords: string;
-  icon: 'h1' | 'h2' | 'h3' | 'list' | 'todo' | 'quote' | 'code' | 'hr' | 'template';
+  icon: 'h1' | 'h2' | 'h3' | 'list' | 'todo' | 'quote' | 'code' | 'hr' | 'template' | 'attachment';
   run: () => void;
 }
 
@@ -69,10 +70,16 @@ export function NoteEditor({
   readOnlyRef.current = readOnly;
   const saveTimerRef = useRef<number | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
+  const titleParts = splitLeadingTitleHeading(note.content, note.title);
+  const titlePrefixRef = useRef(titleParts.prefix);
   const lastLocalMarkdownRef = useRef<string>(note.content);
+  const [editorFocused, setEditorFocused] = useState(false);
+  const [wikiSearchFocused, setWikiSearchFocused] = useState(false);
+  const keyboard = useVisualViewport((editorFocused || wikiSearchFocused) && !readOnly);
   const activeNoteIdRef = useRef<string>(note.id);
+  const activeTitleRef = useRef(note.title);
   const isHydratingRef = useRef<boolean>(false);
-  const pendingSaveRef = useRef<{ noteId: string; markdown: string } | null>(null);
+  const pendingSaveRef = useRef<{ noteId: string; markdown: string; originalTitle: string } | null>(null);
   const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
   const savingRef = useRef(false);
   const hasDeferredRemoteRef = useRef<boolean>(false);
@@ -95,7 +102,7 @@ export function NoteEditor({
     savingRef.current = true;
     const attemptPromise = inFlightSaveRef.current
       .catch(() => undefined)
-      .then(() => Promise.resolve(onSaveMarkdownRef.current(pending.markdown, pending.noteId)))
+      .then(() => Promise.resolve(onSaveMarkdownRef.current(pending.markdown, pending.noteId, pending.originalTitle)))
       .catch((err) => {
         if (inFlightSaveRef.current === attemptPromise && pendingSaveRef.current === null) {
           pendingSaveRef.current = pending;
@@ -143,14 +150,18 @@ export function NoteEditor({
   // Refs for latest menu state inside ProseMirror handleKeyDown
   const menuKeyHandlerRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
 
+  useEffect(() => {
+    if (!wikiMenu.open) setWikiSearchFocused(false);
+  }, [wikiMenu.open]);
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
         heading: { levels: [1, 2, 3] },
+        link: { openOnClick: false },
       }),
       TaskList,
       TaskItem.configure({ nested: true }),
-      Link.configure({ openOnClick: false }),
       Placeholder.configure({
         placeholder: "'/' 로 블록·템플릿 추가, '[[' 로 노트 연결, 텍스트 드래그로 빠른 서식...",
       }),
@@ -165,11 +176,13 @@ export function NoteEditor({
       }),
     ],
     editable: !readOnly,
-    content: preprocessWikiLinksForEditor(note.content),
+    content: preprocessWikiLinksForEditor(titleParts.body),
+    onFocus: () => setEditorFocused(true),
+    onBlur: () => setEditorFocused(false),
     editorProps: {
       attributes: {
         class:
-          'max-w-none focus:outline-none min-h-[58vh] px-0.5 py-2 text-[var(--text-primary)]',
+          'max-w-none focus:outline-none min-h-[52dvh] px-0.5 py-2 text-[var(--text-primary)]',
       },
       handleDOMEvents: {
         compositionstart: () => {
@@ -291,10 +304,12 @@ export function NoteEditor({
       const storage = ed.storage as unknown as {
         markdown?: { getMarkdown: () => string };
       };
-      const md = storage.markdown?.getMarkdown() ?? ed.getText();
+      const body = storage.markdown?.getMarkdown() ?? ed.getText();
+      const md = joinLeadingTitleHeading(titlePrefixRef.current, body);
       lastLocalMarkdownRef.current = md;
       pendingSaveRef.current = {
         noteId: activeNoteIdRef.current,
+        originalTitle: activeTitleRef.current,
         markdown: md,
       };
 
@@ -343,6 +358,7 @@ export function NoteEditor({
       markdown?: { getMarkdown: () => string };
     };
     const currentMd = storage.markdown?.getMarkdown() ?? '';
+    const projected = splitLeadingTitleHeading(note.content, note.title);
     if (lastLoadedNoteIdRef.current !== note.id) {
       // Flush any unsaved snapshot belonging to the previous note before switching
       if (pendingSaveRef.current && pendingSaveRef.current.noteId !== note.id) {
@@ -350,10 +366,12 @@ export function NoteEditor({
       }
       lastLoadedNoteIdRef.current = note.id;
       activeNoteIdRef.current = note.id;
+      activeTitleRef.current = note.title;
+      titlePrefixRef.current = projected.prefix;
       lastLocalMarkdownRef.current = note.content;
       isHydratingRef.current = true;
       try {
-        editor.commands.setContent(preprocessWikiLinksForEditor(note.content), {
+        editor.commands.setContent(preprocessWikiLinksForEditor(projected.body), {
           emitUpdate: false,
         });
       } finally {
@@ -362,23 +380,23 @@ export function NoteEditor({
       setSlashMenu((prev) => ({ ...prev, open: false }));
       setWikiMenu((prev) => ({ ...prev, open: false }));
       setSelectionBar((prev) => ({ ...prev, visible: false }));
-    } else if (
-      currentMd.trim() !== note.content.trim() &&
-      lastLocalMarkdownRef.current.trim() !== note.content.trim()
-    ) {
+    } else if (lastLocalMarkdownRef.current !== note.content || titlePrefixRef.current !== projected.prefix || activeTitleRef.current !== note.title) {
       if (isComposingRef.current || savingRef.current || pendingSaveRef.current !== null) {
         // Defer applying remote update until IME composition / pending local save finishes
         hasDeferredRemoteRef.current = true;
         return;
       }
       hasDeferredRemoteRef.current = false;
+      activeTitleRef.current = note.title;
+      titlePrefixRef.current = projected.prefix;
+      lastLocalMarkdownRef.current = note.content;
+      if (currentMd.trim() === projected.body.trim()) return;
       const wasFocused = editor.isFocused;
       const prevFrom = editor.state.selection.from;
       const prevTo = editor.state.selection.to;
-      lastLocalMarkdownRef.current = note.content;
       isHydratingRef.current = true;
       try {
-        editor.commands.setContent(preprocessWikiLinksForEditor(note.content), {
+        editor.commands.setContent(preprocessWikiLinksForEditor(projected.body), {
           emitUpdate: false,
         });
         if (wasFocused) {
@@ -392,7 +410,7 @@ export function NoteEditor({
         isHydratingRef.current = false;
       }
     }
-  }, [editor, flushPendingSave, note.id, note.content, remoteSyncTick]);
+  }, [editor, flushPendingSave, note.id, note.title, note.content, remoteSyncTick]);
 
   // Issue 08 Fix: Flush pending save on unmount (e.g., switching to Graph/Table/Kanban/Calendar)
   useEffect(() => {
@@ -410,6 +428,17 @@ export function NoteEditor({
         : editor.chain().focus();
 
     const base: SlashCommandItem[] = [
+      {
+        id: 'attachment',
+        label: '이미지/PDF 첨부',
+        description: '기기에서 첨부파일 선택',
+        keywords: 'attach attachment image pdf 파일 이미지 첨부',
+        icon: 'attachment',
+        run: () => {
+          deleteIfTriggered().run();
+          fileInputRef.current?.click();
+        },
+      },
       {
         id: 'h1',
         label: '제목 1',
@@ -691,6 +720,8 @@ export function NoteEditor({
         return <Code className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'hr':
         return <Minus className="h-4 w-4 text-[var(--text-secondary)]" />;
+      case 'attachment':
+        return <Paperclip className="h-4 w-4 text-[var(--text-secondary)]" />;
       case 'template':
         return <LayoutTemplate className="h-4 w-4 text-[var(--accent)]" />;
     }
@@ -729,6 +760,7 @@ export function NoteEditor({
 
   return (
     <div
+      data-keyboard-visible={!!keyboard}
       className="relative flex flex-1 flex-col"
       onClickCapture={async (e) => {
         const link = (e.target as Element).closest('a')?.getAttribute('href');
@@ -768,70 +800,31 @@ export function NoteEditor({
           }
         }}
       />
-      {/* Clean Canvas subtle quick action bar */}
-      <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--text-secondary)]">
-        <button
-          type="button"
-          onClick={() => {
-            if (!editor) return;
-            const pos = editor.state.selection.from;
-            setSlashMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
-          }}
-          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-        >
-          <Plus className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <span>블록 / 템플릿</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            if (!editor) return;
-            const pos = editor.state.selection.from;
-            setWikiMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
-            window.setTimeout(() => wikiSearchInputRef.current?.focus(), 20);
-          }}
-          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--accent)] transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)]"
-        >
-          <Link2 className="h-3.5 w-3.5" />
-          <span>노트 연결 ([[)</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => editor?.chain().focus().toggleTaskList().run()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-        >
-          <CheckSquare className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <span>체크리스트</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-        >
-          <Quote className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <span>인용</span>
-        </button>
-        <button
-          type="button"
-          disabled={readOnly}
-          onClick={() => fileInputRef.current?.click()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-          title="이미지 또는 PDF 첨부 (드래그 앤 드롭 가능)"
-        >
-          <Paperclip className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <span>이미지/PDF</span>
-        </button>
-        {attachNotice && (
-          <span className="ml-auto rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-            {attachNotice}
-          </span>
-        )}
-      </div>
-
+      {attachNotice && <p role="status" className="mb-2 break-words text-xs text-[var(--accent)]">{attachNotice}</p>}
       <EditorContent editor={editor} />
+      {keyboard && editorFocused && editor && (
+        <>
+          <div aria-hidden="true" className="shrink-0" style={{ height: keyboard.bottom + 48 }} />
+          <KeyboardToolbar bottom={keyboard.bottom}
+            onBlocks={() => {
+              const pos = editor.state.selection.from;
+              setWikiMenu(menu => ({ ...menu, open: false }));
+              setSlashMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
+            }}
+            onLink={() => {
+              const pos = editor.state.selection.from;
+              setSlashMenu(menu => ({ ...menu, open: false }));
+              setWikiMenu({ open: true, query: '', from: pos, to: pos, selectedIndex: 0 });
+            }}
+            onChecklist={() => editor.chain().focus().toggleTaskList().run()}
+            onQuote={() => editor.chain().focus().toggleBlockquote().run()}
+            onAttachment={() => fileInputRef.current?.click()}
+          />
+        </>
+      )}
 
       {/* Clean Canvas Selection Floating Toolbar */}
-      {!readOnly && selectionBar.visible && editor && (
+      {!readOnly && !keyboard && selectionBar.visible && editor && (
         <div
           style={{
             top: selectionBar.top,
@@ -904,14 +897,14 @@ export function NoteEditor({
 
       {slashMenu.open && slashItems.length > 0 && (
         <div
-          style={{ boxShadow: 'var(--shadow-popover)' }}
-          className="fixed bottom-8 left-1/2 z-40 w-80 -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+          style={{ boxShadow: 'var(--shadow-popover)', bottom: keyboard ? keyboard.bottom + 50 : 'max(2rem, env(safe-area-inset-bottom))' }}
+          className="fixed left-1/2 z-40 w-80 max-w-[92vw] -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
         >
           <div className="flex items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
             <span>블록 & 템플릿 삽입</span>
             <span className="font-mono text-[10px]">↑↓ · ↵</span>
           </div>
-          <div className="max-h-64 overflow-y-auto">
+          <div className="max-h-64 overflow-y-auto" style={keyboard ? { maxHeight: Math.max(80, keyboard.height - 112) } : undefined}>
             {slashItems.map((item, idx) => (
               <button
                 key={item.id}
@@ -949,8 +942,8 @@ export function NoteEditor({
 
       {wikiMenu.open && (
         <div
-          style={{ boxShadow: 'var(--shadow-popover)' }}
-          className="fixed bottom-8 left-1/2 z-40 w-96 max-w-[92vw] -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2"
+          style={{ boxShadow: 'var(--shadow-popover)', bottom: keyboard ? keyboard.bottom + 50 : 'max(2rem, env(safe-area-inset-bottom))' }}
+          className="fixed left-1/2 z-40 w-96 max-w-[92vw] -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2"
         >
           <div className="mb-1.5 flex items-center justify-between px-1.5 text-[11px] font-medium text-[var(--accent)]">
             <span>
@@ -973,6 +966,8 @@ export function NoteEditor({
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             <input
               ref={wikiSearchInputRef}
+              onFocus={() => setWikiSearchFocused(true)}
+              onBlur={() => setWikiSearchFocused(false)}
               value={wikiMenu.query}
               onChange={(e) =>
                 setWikiMenu((prev) => ({
@@ -1016,7 +1011,7 @@ export function NoteEditor({
             />
           </div>
 
-          <div className="max-h-60 overflow-y-auto">
+          <div className="max-h-60 overflow-y-auto" style={keyboard ? { maxHeight: Math.max(64, keyboard.height - 160) } : undefined}>
             {wikiOptions.map((opt, idx) => (
               <button
                 key={opt.key}

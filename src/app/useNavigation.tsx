@@ -5,7 +5,8 @@ import { useTheme } from '../lib/theme';
 import { useOnlineStatus } from '../lib/useOnlineStatus';
 import { isTauriEnv } from '../lib/vaultAdapter';
 import { flushPendingEditorSave, useNoteStore } from '../stores/noteStore';
-type ViewMode = 'home' | 'editor' | 'table' | 'kanban' | 'calendar' | 'graph';
+import { useScreenLayout } from './useScreenLayout';
+export type ViewMode = 'home' | 'editor' | 'table' | 'kanban' | 'calendar' | 'graph';
 export function useNavigation() {
   const { selectNote, createNote, setQuickOpenVisible } = useNoteStore(
     useShallow((s) => ({
@@ -16,15 +17,28 @@ export function useNavigation() {
   );
   const { theme, toggleTheme } = useTheme();
   const isOnline = useOnlineStatus();
-  const [leftSidebarOpen, setLeftSidebarOpen] = useState(() =>
-    typeof window === 'undefined' ? true : window.innerWidth >= 768,
-  );
-  const [rightPanelOpen, setRightPanelOpen] = useState(() =>
-    typeof window === 'undefined' ? true : window.innerWidth >= 1024,
-  );
+  const layout = useScreenLayout();
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileListOpen, setMobileListOpen] = useState(true);
+  const leftSidebarOpen = layout === 'desktop' ? desktopSidebarOpen : layout === 'tablet' ? drawerOpen : mobileListOpen;
+  const setLeftSidebarOpen = layout === 'desktop' ? setDesktopSidebarOpen : layout === 'tablet' ? setDrawerOpen : setMobileListOpen;
+  const [desktopRightOpen, setDesktopRightOpen] = useState(true);
+  const [compactRightOpen, setCompactRightOpen] = useState(false);
+  const rightPanelOpen = layout === 'desktop' ? desktopRightOpen : compactRightOpen;
+  const setRightPanelOpen = layout === 'desktop' ? setDesktopRightOpen : setCompactRightOpen;
+  const openWorkspace = useCallback(() => {
+    setMobileListOpen(false);
+    setDrawerOpen(false);
+    setCompactRightOpen(false);
+  }, []);
   const [templateGalleryOpen, setTemplateGalleryOpen] = useState(false);
   const [templateDraft, setTemplateDraft] = useState<TemplateInitialDraft | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>('editor');
+  const [viewMode, updateViewMode] = useState<ViewMode>('editor');
+  const setViewMode = useCallback((mode: ViewMode) => {
+    updateViewMode(mode);
+    openWorkspace();
+  }, [openWorkspace]);
   const [webClipperOpen, setWebClipperOpen] = useState(false);
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -56,7 +70,7 @@ export function useNavigation() {
       if (!(await flushBeforeTransition())) return;
       setViewMode(nextMode);
     },
-    [flushBeforeTransition],
+    [flushBeforeTransition, setViewMode],
   );
 
   const handleSelectNote = useCallback(
@@ -64,10 +78,14 @@ export function useNavigation() {
       if (!(await flushBeforeTransition())) return;
 
       await selectNote(noteId);
-      if (openEditor) setViewMode('editor');
+      if (openEditor && useNoteStore.getState().activeNoteId === noteId) setViewMode('editor');
     },
-    [flushBeforeTransition, selectNote],
+    [flushBeforeTransition, selectNote, setViewMode],
   );
+  const showNoteList = async () => {
+    if (await flushBeforeTransition()) setLeftSidebarOpen(true);
+  };
+
   useEffect(() => {
     const isDesktopApp = isTauriEnv();
     const onKeyDown = (e: KeyboardEvent) => {
@@ -122,8 +140,10 @@ export function useNavigation() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [createNote, flushBeforeTransition, setQuickOpenVisible, switchViewMode, viewMode]);
+  }, [createNote, flushBeforeTransition, setQuickOpenVisible, switchViewMode, viewMode, setLeftSidebarOpen, setViewMode]);
   return {
+    layout,
+    showNoteList,
     theme,
     toggleTheme,
     isOnline,

@@ -21,7 +21,10 @@ it('L01 L03 keeps shortcuts, modal focus and sidebar toggling across the split s
     await act(async () => root.render(<App />));
     expect(initVault).toHaveBeenCalledTimes(1);
     expect(host.querySelector('aside')).toBeTruthy();
-    const teamShare = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === '팀 공유');
+    const share = [...host.querySelectorAll<HTMLButtonElement>('header button')].find(b => b.textContent?.trim() === '공유');
+    expect(share).toBeTruthy();
+    act(() => share!.click());
+    const teamShare = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.includes('팀 공유'));
     expect(teamShare).toBeTruthy();
     act(() => teamShare!.click());
     const options = [...host.querySelectorAll('[aria-pressed]')];
@@ -122,13 +125,19 @@ it('expands nested folders and creates children and notes in the clicked folder'
   try {
     await act(async () => root.render(<App />));
     expect(button('회의록 접기')).toBeTruthy();
-    expect(button('읽기 전용에 새 노트 만들기')?.disabled).toBe(true);
-    expect(button('읽기 전용에 하위 폴더 만들기')?.disabled).toBe(true);
+    const menuAction = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find(b => b.textContent?.trim() === label)!;
+    act(() => button('읽기 전용 폴더 작업')!.click());
+    expect(menuAction('새 노트 만들기').disabled).toBe(true);
+    expect(menuAction('하위 폴더 만들기').disabled).toBe(true);
+    expect(menuAction('폴더 삭제').disabled).toBe(true);
+    act(() => document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="닫기"]')!.click());
 
     act(() => button('회의록 접기')!.click());
     expect(button('회의록/2026 접기')).toBeNull();
     expect(button('회의록 펼치기')?.getAttribute('aria-expanded')).toBe('false');
-    act(() => button('회의록에 하위 폴더 만들기')!.click());
+    act(() => button('회의록 폴더 작업')!.click());
+    act(() => menuAction('하위 폴더 만들기').click());
     const input = host.querySelector<HTMLInputElement>('input[aria-label="회의록의 하위 폴더 이름"]')!;
     expect(document.activeElement).toBe(input);
     act(() => {
@@ -139,17 +148,19 @@ it('expands nested folders and creates children and notes in the clicked folder'
     act(() => input.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(createFolder).toHaveBeenCalledWith('회의록/2027');
     expect(button('회의록 접기')?.getAttribute('aria-expanded')).toBe('true');
-    await act(async () => button('회의록/2027에 새 노트 만들기')!.click());
+    act(() => button('회의록/2027 폴더 작업')!.click());
+    await act(async () => menuAction('새 노트 만들기').click());
     expect(createNote).toHaveBeenCalledWith('새 노트', undefined, '회의록/2027');
     expect(useNoteStore.getState().selectedFolder).toBe('회의록/2027');
-    expect(button('읽기 전용 폴더 삭제')?.disabled).toBe(true);
-    act(() => button('회의록 폴더 삭제')!.click());
+    act(() => button('회의록 폴더 작업')!.click());
+    act(() => menuAction('폴더 삭제').click());
     let dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain('하위 폴더 3개');
     const action = (label: string) => [...dialog.querySelectorAll('button')].find(b => b.textContent === label)!;
     act(() => action('취소').click());
     expect(deleteFolder).not.toHaveBeenCalled();
-    act(() => button('회의록 폴더 삭제')!.click());
+    act(() => button('회의록 폴더 작업')!.click());
+    act(() => menuAction('폴더 삭제').click());
     dialog = document.body.querySelector('[role="dialog"]')!;
     await act(async () => action('폴더 삭제').click());
     expect(deleteFolder).toHaveBeenCalledWith('회의록');
@@ -192,7 +203,9 @@ it('creates notes in the chosen kanban column and folder', async () => {
   try {
     await act(async () => root.render(<App />));
     await act(async () => {
-      [...host.querySelectorAll('button')].find(b => b.title === '칸반' || b.textContent?.trim() === '칸반')!.click();
+      const view = host.querySelector<HTMLSelectElement>('[aria-label="보기 선택"]')!;
+      view.value = 'kanban';
+      view.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await clickLabel('진행중 상태로 새 노트 만들기');
     expect(createNote).toHaveBeenCalledTimes(1);
@@ -216,6 +229,80 @@ it('creates notes in the chosen kanban column and folder', async () => {
     host.remove();
     useNoteStore.setState(original);
     useFolderSyncStore.setState(originalSync);
+    vi.unstubAllGlobals();
+  }
+});
+
+it('switches between the mobile list, tablet drawer and desktop sidebar', async () => {
+  const original = useNoteStore.getState();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('innerWidth', 360);
+  useNoteStore.setState({ initVault: vi.fn(), activeNoteId: null, notes: [], folders: [] });
+  const button = (label: string) => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+  const resize = (width: number) => act(() => {
+    window.innerWidth = width;
+    window.dispatchEvent(new Event('resize'));
+  });
+  try {
+    await act(async () => root.render(<App />));
+    expect(host.querySelector('.linknote-sidebar')).toBeTruthy();
+    expect(button('새 노트')?.classList.contains('fixed')).toBe(true);
+    const view = host.querySelector<HTMLSelectElement>('[aria-label="보기 선택"]')!;
+    await act(async () => {
+      view.value = 'kanban';
+      view.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.querySelector('.linknote-sidebar')).toBeNull();
+    await act(async () => button('노트 목록으로 돌아가기')!.click());
+    expect(host.querySelector('.linknote-sidebar')).toBeTruthy();
+
+    resize(820);
+    expect(host.querySelector('.linknote-sidebar')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('header button')!.click());
+    expect(host.querySelector('.linknote-sidebar')?.classList.contains('fixed')).toBe(true);
+    expect(button('사이드바 닫기')).toBeTruthy();
+
+    resize(1280);
+    expect(host.querySelector('.linknote-sidebar')?.classList.contains('fixed')).toBe(false);
+    act(() => host.querySelector<HTMLButtonElement>('header button')!.click());
+    expect(host.querySelector('.linknote-sidebar')).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    useNoteStore.setState(original);
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps a single editor title when switching notes with properties', async () => {
+  const original = useNoteStore.getState();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const notes = ['첫 노트', '둘째 노트'].map((title, index) => ({
+    id: String(index), title, filePath: title + '.md', content: '# ' + title + '\n\n본문',
+    contentHash: String(index), updatedAt: index,
+  }));
+  const metadataRecords = notes.map(({ id, title, filePath, contentHash, updatedAt }) => ({
+    noteId: id, title, filePath, contentHash, updatedAt, folderPath: '',
+    status: '대기' as const, dueDate: null, tags: [], assignee: null,
+  }));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useNoteStore.setState({ initVault: vi.fn(), vaultReady: true, notes, metadataRecords, activeNoteId: notes[0].id });
+  try {
+    await act(async () => root.render(<App />));
+    for (const note of [notes[1], notes[0]]) {
+      await act(async () => useNoteStore.setState({ activeNoteId: note.id }));
+      expect(host.querySelectorAll('main h1')).toHaveLength(1);
+      expect(host.querySelector<HTMLTextAreaElement>('h1 textarea')?.value).toBe(note.title);
+    }
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    useNoteStore.setState(original);
     vi.unstubAllGlobals();
   }
 });

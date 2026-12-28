@@ -45,6 +45,6 @@ export function registerEditorFlusher(flusher: (() => Promise<void>) | null): vo
  * Throws if persistence fails so the caller can abort destructive navigation/transitions (H-05).
  */
 export async function flushPendingEditorSave(): Promise<void> {
-  await titleFlusher?.();
   await activeEditorFlusher?.();
+  await titleFlusher?.();
 }

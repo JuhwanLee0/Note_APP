@@ -59,7 +59,7 @@ export function CalendarView({
   };
 
   return (
-    <div className="flex flex-1 flex-col overflow-auto bg-[var(--bg-canvas)] px-8 py-6">
+    <div className="flex flex-1 flex-col overflow-auto bg-[var(--bg-canvas)] min-h-0 px-3 py-4 sm:px-6 sm:py-6">
       <div className="mb-5 flex items-center justify-between">
         <div>
           <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
@@ -73,6 +73,7 @@ export function CalendarView({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            aria-label="이전 달"
             onClick={prevMonth}
             className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
@@ -90,6 +91,7 @@ export function CalendarView({
           </button>
           <button
             type="button"
+            aria-label="다음 달"
             onClick={nextMonth}
             className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
@@ -98,7 +100,7 @@ export function CalendarView({
         </div>
       </div>
 
-      <div className="grid grid-cols-7 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+      <div className="grid min-w-[460px] shrink-0 grid-cols-7 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
         {['일', '월', '화', '수', '목', '금', '토'].map((w) => (
           <div
             key={w}
@@ -128,7 +130,7 @@ export function CalendarView({
           return (
             <div
               key={dateStr}
-              className={`group flex min-h-28 flex-col border-b border-[var(--border-hairline)] p-2 transition-colors hover:bg-[var(--bg-sidebar)]/60 ${
+              className={`folder-row flex min-h-28 flex-col border-b border-[var(--border-hairline)] p-2 transition-colors hover:bg-[var(--bg-sidebar)]/60 ${
                 isLastCol ? '' : 'border-r'
               }`}
             >
@@ -145,8 +147,8 @@ export function CalendarView({
                 <button
                   type="button"
                   onClick={() => onCreateNoteForDate(dateStr)}
-                  className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] group-hover:opacity-100"
-                  title={`${dateStr} 새 노트`}
+                  className="folder-menu-trigger rounded p-0.5 text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)]"
+                  aria-label={`${dateStr} 새 노트`}
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>

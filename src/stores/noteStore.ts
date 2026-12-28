@@ -1,3 +1,4 @@
+import { replaceLeadingTitleHeading } from '../features/database/leadingTitleHeading';
 import { pendingChange, publishLocal, recordChange, stageDeletion } from './manifestChanges';
 import { rememberAttachmentHashes, scheduleAttachmentSync } from '../features/sync/attachmentQueue';
 import { create } from 'zustand';
@@ -148,7 +149,7 @@ interface NoteState {
     session?: YjsNoteSession | null;
     boundEpoch?: number;
   }) => Promise<void>;
-  renameActiveNote: (newTitle: string) => Promise<number>;
+  renameActiveNote: (newTitle: string, flushedNoteId?: string) => Promise<number>;
   openOrCreateWikiLink: (targetText: string) => Promise<NoteDocument>;
   linkMentionInNote: (
     sourceNoteId: string,
@@ -1439,28 +1440,45 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       }
     }),
 
-  renameActiveNote: async (newTitle: string) => {
+  renameActiveNote: async (newTitle, flushedNoteId) => {
     const initial = get();
-    const initialNote = initial.notes.find((n) => n.id === initial.activeNoteId);
-    if (!initialNote || !initial.vaultId) return 0;
-
-    if (isNoteSyncedReadOnly(initial.vaultId, initialNote)) {
-      set({ conflictMessage: READ_ONLY_NOTE_MESSAGE });
-      return 0;
+    const epoch = vaultSwitchEpoch;
+    const initialNote = initial.notes.find(n => n.id === initial.activeNoteId);
+    if (!initialNote || !initial.vaultId || (flushedNoteId && flushedNoteId !== initialNote.id)) {
+      throw new Error('현재 노트가 변경되었습니다.');
     }
 
-    const ok = await tryFlushEditorBeforeTransition((conflictMessage) =>
-      set({ isSaving: false, conflictMessage })
-    );
-    if (!ok) return 0;
+    if (!flushedNoteId && !(await tryFlushEditorBeforeTransition(conflictMessage => set({ conflictMessage })))) {
+      throw new Error('편집 내용을 먼저 저장해 주세요.');
+    }
 
     const { notes, activeNoteId, vaultId } = get();
-    const current = notes.find((n) => n.id === activeNoteId);
-    if (!current || !vaultId) return 0;
+    const current = notes.find(n => n.id === activeNoteId);
+    if (!current || current.id !== initialNote.id || !vaultId || initial.vaultId !== vaultId || epoch !== vaultSwitchEpoch) {
+      throw new Error('현재 노트가 변경되었습니다.');
+    }
+    if (isNoteSyncedReadOnly(vaultId, current)) throw new Error(READ_ONLY_NOTE_MESSAGE);
+    if (current.title === newTitle) return 0;
 
-    const prevHashById = new Map(notes.map((n) => [n.id, n.contentHash]));
-    const result = await vaultAdapter.renameNote(current.filePath, newTitle, vaultId);
-    await get().refreshIndexState();
+    const prevHashById = new Map(notes.map(n => [n.id, n.contentHash]));
+    const result = await enqueueNoteMutation(current.id, async () => {
+      if (epoch !== vaultSwitchEpoch || get().vaultId !== vaultId || get().activeNoteId !== current.id) {
+        throw new Error('현재 노트가 변경되었습니다.');
+      }
+      const latest = get().notes.find(n => n.id === current.id);
+      if (!latest || latest.filePath !== current.filePath) throw new Error('현재 파일이 변경되었습니다.');
+      const renamed = await vaultAdapter.renameNote(latest.filePath, newTitle, vaultId);
+      if (epoch === vaultSwitchEpoch && get().vaultId === vaultId) await get().refreshIndexState();
+      return renamed;
+    });
+    if (epoch !== vaultSwitchEpoch || get().vaultId !== vaultId) return result.updatedBacklinkCount;
+    const renamed = get().notes.find(note => note.id === result.note.id);
+    const liveSession = syncManager.getSession(vaultId, result.note.id);
+    if (renamed && liveSession && !liveSession.isDisposed && !liveSession.isReadOnly) {
+      liveSession.applyLocalContent(replaceLeadingTitleHeading(liveSession.getContent(), current.title, renamed.title));
+      liveSession.applyLocalMetadata({ title: renamed.title });
+      if (liveSession.getContent() === renamed.content) liveSession.setLastExportedHash(renamed.contentHash);
+    }
     set({
       activeNoteId: result.note.id,
       lastSavedAt: result.note.updatedAt,

@@ -210,7 +210,11 @@ export function Workspace({ navigation }: { navigation: Navigation }) {
 
       {/* Right Backlinks Sidebar */}
       {activeNote && viewMode === 'editor' && rightPanelOpen && (
-        <BacklinksPanel
+        <div className="absolute inset-y-0 right-0 z-20 w-[min(20rem,100%)] border-l border-[var(--border-hairline)] bg-[var(--bg-canvas)] lg:static lg:z-auto lg:block lg:w-auto lg:shrink-0">
+          <button type="button" onClick={() => navigation.setRightPanelOpen(false)}
+            className="min-h-11 px-4 text-xs lg:hidden">연결된 노트 닫기</button>
+          <div className="h-[calc(100%-44px)] overflow-y-auto lg:h-full">
+          <BacklinksPanel
           activeNote={activeNote}
           allNotes={notes}
           backlinks={backlinks}
@@ -227,7 +231,9 @@ export function Workspace({ navigation }: { navigation: Navigation }) {
           onLinkMention={(sourceId, matchedText, targetTitle) => {
             linkMentionInNote(sourceId, matchedText, targetTitle);
           }}
-        />
+          />
+          </div>
+        </div>
       )}
     </>
   );

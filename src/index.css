@@ -275,3 +275,66 @@ body {
   height: 0;
   pointer-events: none;
 }
+
+.linknote-shell {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+}
+
+.linknote-shell[data-macos-titlebar-overlay="true"] .linknote-sidebar {
+  padding-top: calc(36px + env(safe-area-inset-top, 0px));
+}
+
+.touch-target,
+.linknote-shell button:has(> svg:only-child),
+[aria-modal="true"] button:has(> svg:only-child) {
+  min-width: 40px;
+  min-height: 40px;
+  align-items: center;
+  justify-content: center;
+}
+
+.touch-target {
+  display: inline-flex;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.linknote-action-panel {
+  max-height: min(90dvh, 44rem);
+  padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  .folder-menu-trigger { opacity: 0; }
+  .folder-row:hover .folder-menu-trigger,
+  .folder-row:focus-within .folder-menu-trigger { opacity: 1; }
+}
+
+@media (max-width: 1023px) {
+  .linknote-sidebar {
+    top: env(safe-area-inset-top, 0px);
+    bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+
+.linknote-editor-scroll:has([data-keyboard-visible="true"]) {
+  scroll-padding-bottom: 4rem;
+}
+
+.linknote-editor-scroll .tiptap {
+  overflow-wrap: anywhere;
+}
+
+.linknote-editor-scroll .tiptap pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (any-pointer: coarse) {
+  .folder-menu-trigger { opacity: 1; }
+  .linknote-action-panel input,
+  .linknote-action-panel textarea { font-size: 16px; }
+}

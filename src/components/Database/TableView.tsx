@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { FileText, Plus, X } from 'lucide-react';
+import { Calendar, FileText, Plus, X } from 'lucide-react';
 import {
   NOTE_STATUSES,
   type NoteMetadataRecord,
   type NoteStatus,
 } from '../../features/database/frontmatterProps';
+import { ActionPanel } from '../Modals/ActionPanel';
+import { NoteDatePicker } from '../Editor/NoteDatePicker';
 
 interface TableViewProps {
   records: NoteMetadataRecord[];
@@ -99,9 +101,11 @@ export function TableView({
   onUpdateMetadata,
   onCreateInFolder,
 }: TableViewProps) {
+  const [dateNoteId, setDateNoteId] = useState<string | null>(null);
+  const dateNote = records.find(record => record.noteId === dateNoteId);
   return (
-    <div className="flex-1 overflow-auto bg-[var(--bg-canvas)] px-8 py-6">
-      <div className="mb-5 flex items-center justify-between gap-4">
+    <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)] px-3 py-4 sm:px-6 sm:py-6">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
@@ -125,8 +129,8 @@ export function TableView({
         </button>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
-        <table className="w-full border-collapse text-left text-xs">
+      <div className="overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+        <table className="w-full min-w-[620px] border-collapse text-left text-xs">
           <thead>
             <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] text-[11px] font-semibold text-[var(--text-muted)]">
               <th className="px-4 py-2.5">제목</th>
@@ -175,28 +179,10 @@ export function TableView({
                   </select>
                 </td>
                 <td className="px-3 py-2.5">
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="date"
-                      value={rec.dueDate ?? ''}
-                      onChange={(e) =>
-                        onUpdateMetadata(rec.noteId, {
-                          dueDate: e.target.value || null,
-                        })
-                      }
-                      className="rounded-md border border-transparent bg-transparent px-1.5 py-1 text-xs text-[var(--text-primary)] hover:border-[var(--border-hairline)] focus:border-[var(--accent)] focus:bg-[var(--bg-subtle)] focus:outline-none"
-                    />
-                    {rec.dueDate && (
-                      <button
-                        type="button"
-                        onClick={() => onUpdateMetadata(rec.noteId, { dueDate: null })}
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-                        title="기한 삭제"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
+                  <button type="button" aria-label={`${rec.title} 마감일 편집`} onClick={() => setDateNoteId(rec.noteId)}
+                    className="flex min-h-11 items-center gap-1.5 rounded-md px-2 text-xs hover:bg-[var(--bg-subtle)]">
+                    <Calendar aria-hidden="true" className="size-3.5 shrink-0" /> {rec.dueDate ?? '마감일'}
+                  </button>
                 </td>
                 <td className="px-3 py-2.5">
                   <AssigneeCell
@@ -221,6 +207,14 @@ export function TableView({
           </tbody>
         </table>
       </div>
+      {dateNote && (
+        <ActionPanel title="마감일 선택" onClose={() => setDateNoteId(null)}>
+          <NoteDatePicker value={dateNote.dueDate} onChange={dueDate => {
+            onUpdateMetadata(dateNote.noteId, { dueDate });
+            setDateNoteId(null);
+          }} />
+        </ActionPanel>
+      )}
     </div>
   );
 }

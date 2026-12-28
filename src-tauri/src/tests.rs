@@ -597,6 +597,9 @@ fn rename_note_updates_backlinks_and_preserves_aliases() {
     assert!(!env.vault_dir.join("사역/구 계획.md").exists());
     assert!(env.vault_dir.join("사역/새 사역 계획.md").exists());
 
+    let renamed_doc = vault.read_note("사역/새 사역 계획.md").unwrap();
+    assert_eq!(renamed_doc.content, "# 새 사역 계획\n\n내용");
+
     let ref_doc = vault.read_note("회의록.md").unwrap();
     assert!(ref_doc.content.contains("[[새 사역 계획]]"));
     assert!(ref_doc.content.contains("[[새 사역 계획|요약본]]"));

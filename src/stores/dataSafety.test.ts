@@ -217,3 +217,15 @@ it('stops a folder deletion when the trash cannot be saved and leaves its folder
   expect(notes.getState().folders).toContain('team/empty');
   expect(history.getState().getVaultTrash(vaultId)).toHaveLength(0);
 });
+
+it('renames the matching heading and filename together, rewriting wiki links once', async () => {
+  const { s } = await setup('inline-title');
+  const target = await s.createNote('초안', '# 초안\n\n본문\n\n# 별도 제목', 'meeting');
+  const linked = await s.createNote('연결', '[[초안]]', 'meeting');
+  await s.selectNote(target.id);
+
+  await expect(s.renameActiveNote('회의록', target.id)).resolves.toBe(1);
+  const renamed = await vaultAdapter.readNote('meeting/회의록.md');
+  expect(renamed).toMatchObject({ id: target.id, title: '회의록', content: '# 회의록\n\n본문\n\n# 별도 제목' });
+  expect((await vaultAdapter.readNote(linked.filePath)).content).toBe('[[회의록]]');
+});

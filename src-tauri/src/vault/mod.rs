@@ -938,6 +938,43 @@ impl VaultState {
         Ok(attachments::list_attachments(&self.conn, folder_path)?)
     }
 
+    fn rename_leading_title_heading(body: &str, old_title: &str, new_title: &str) -> String {
+        let mut offset = 0;
+        for line in body.split_inclusive('\n') {
+            let without_newline = line.trim_end_matches(['\r', '\n']);
+            if without_newline.trim().is_empty() {
+                offset += line.len();
+                continue;
+            }
+            let unindented = without_newline.trim_start_matches(' ');
+            let indent = without_newline.len() - unindented.len();
+            let Some(heading) = unindented.strip_prefix('#') else {
+                break;
+            };
+            if indent > 3 || !heading.starts_with([' ', '\t']) {
+                break;
+            }
+            let text = heading.trim();
+            let before_hashes = text.trim_end_matches('#');
+            let title = if before_hashes.len() < text.len() && before_hashes.ends_with([' ', '\t']) {
+                before_hashes.trim_end()
+            } else {
+                text
+            };
+            if normalize_nfc(title) == normalize_nfc(old_title.trim()) {
+                let heading_start = offset + without_newline.len() - heading.trim_start().len();
+                return format!(
+                    "{}{}{}",
+                    &body[..heading_start],
+                    new_title,
+                    &body[offset + without_newline.len()..]
+                );
+            }
+            break;
+        }
+        body.to_string()
+    }
+
     pub fn rename_note(
         &mut self,
         old_file_path: &str,
@@ -1011,7 +1048,8 @@ impl VaultState {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         fm.set_linknote_id(&id);
         fm.set("title", &format!("\"{}\"", clean_title.replace('"', "\\\"")));
-        let rendered_target = fm.render(old_split.body);
+        let renamed_body = Self::rename_leading_title_heading(old_split.body, &old_title, &clean_title);
+        let rendered_target = fm.render(&renamed_body);
         let new_hash = sha256_hex(rendered_target.as_bytes());
         let updated_at = now_millis();
 
